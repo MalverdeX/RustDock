@@ -538,33 +538,85 @@ impl App {
         Self::new(&name, p, &name, p)
     }
 }
-// Some updaters rename a live executable before replacing it. Windows can
-// report that backup path until the process exits. Only trust a sibling of
-// an existing pin, never a similarly named executable from another folder.
-fn backup_target(path: &str) -> Option<&str> {
-    let (original, suffix) = path.rsplit_once('.')?;
-    if !original
-        .get(original.len().checked_sub(4)?..)?
-        .eq_ignore_ascii_case(".exe")
-    {
+// QueryFullProcessImageNameW follows renames. The main module's loader
+// entry normally retains the original filename even after an in-place update.
+// Pass the actual module handle: NULL returns the renamed path on Windows 11.
+unsafe fn launch_image(hwnd: HWND) -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcessModules, K32GetModuleFileNameExW,
+    };
+    let mut pid = 0;
+    if GetWindowThreadProcessId(hwnd, &mut pid) == 0 {
         return None;
     }
-    let suffix = suffix.to_ascii_lowercase();
-    (matches!(suffix.as_str(), "old" | "bak" | "backup")
-        || suffix
-            .strip_suffix("-backup")
-            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains(['\\', '/'])))
-    .then_some(original)
+    let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut module: HMODULE = null_mut();
+    let mut needed = 0;
+    let bytes = size_of::<HMODULE>() as u32;
+    let mut buf = [0u16; 2048];
+    let n = if K32EnumProcessModules(process, &mut module, bytes, &mut needed) != 0
+        && needed >= bytes
+        && !module.is_null()
+    {
+        K32GetModuleFileNameExW(process, module, buf.as_mut_ptr(), buf.len() as u32) as usize
+    } else {
+        0
+    };
+    CloseHandle(process);
+    (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
 }
-fn pin_for_backup<'a>(path: &str, pins: &'a [App]) -> Option<&'a str> {
-    let exe = backup_target(path)?;
-    pins.iter()
-        .find(|a| {
-            [a.path.as_str(), a.source.as_str()]
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(exe))
+fn exe_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+fn resolve_pin<'a>(
+    path: &str,
+    pins: &'a [App],
+    lookup: impl FnOnce() -> Option<String>,
+) -> Option<&'a str> {
+    let parent = Path::new(path).parent()?;
+    let same_folder = |p: &str| {
+        exe_path(p)
+            && Path::new(p)
+                .parent()
+                .is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case(parent.as_os_str()))
+    };
+    let candidates = || {
+        pins.iter()
+            .flat_map(|a| [(&a.path, &a.key), (&a.source, &a.key)])
+            .filter(|(p, _)| same_folder(p))
+    };
+    if let Some((_, k)) = candidates().find(|(p, _)| p.eq_ignore_ascii_case(path)) {
+        return Some(k);
+    }
+    if candidates().next().is_none() {
+        return None;
+    }
+    if let Some(original) = lookup() {
+        if exe_path(&original) {
+            return candidates()
+                .find(|(p, _)| p.eq_ignore_ascii_case(&original))
+                .map(|(_, k)| k.as_str());
+        }
+    }
+    // If access was denied, accept only a backup marker after the entire
+    // pinned filename. An intervening version label may contain several dots.
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "old" | "bak" | "backup") && !ext.ends_with("-backup") {
+        return None;
+    }
+    candidates()
+        .find(|(p, _)| {
+            path.as_bytes().get(p.len()) == Some(&b'.')
+                && path
+                    .get(..p.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(p))
         })
-        .map(|a| a.key.as_str())
+        .map(|(_, k)| k.as_str())
 }
 #[test]
 fn backup_window_belongs_to_its_original_pin() {
@@ -581,21 +633,41 @@ fn backup_window_belongs_to_its_original_pin() {
         },
     );
     let pins = [app];
+    assert_eq!(
+        resolve_pin(original, &pins, || panic!("no lookup for exact pin")),
+        Some("voice")
+    );
+    assert_eq!(
+        resolve_pin(r"C:\Apps\random-12.tmp", &pins, || Some(original.into())),
+        Some("voice")
+    );
+    assert_eq!(
+        resolve_pin(r"C:\Apps\Voice.exe.before55.bak", &pins, || Some(
+            r"C:\Apps\Other.exe".into()
+        )),
+        None
+    );
+    assert_eq!(
+        resolve_pin(r"C:\Apps\Voice.old.exe", &pins, || Some(original.into())),
+        Some("voice")
+    );
     for image in [
         r"C:\Apps\Voice.exe.voice-backup",
         r"c:\APPS\VOICE.EXE.BAK",
         r"C:\Apps\Voice.exe.old",
+        r"C:\Apps\Voice.exe.before55.bak",
+        r"C:\Apps\Voice.exe.v5.5.1.BAK",
     ] {
-        assert_eq!(pin_for_backup(image, &pins), Some("voice"));
+        assert_eq!(resolve_pin(image, &pins, || None), Some("voice"));
     }
     for image in [
         r"C:\Other\Voice.exe.voice-backup",
-        r"C:\Apps\Voice.exe",
+        r"C:\Apps\Voice.exe.other\copy.bak",
         r"C:\Apps\Voice.exe.helper.exe",
         r"C:\Apps\Voice.exe.tmp",
         r"C:\Apps\Voice.exe.backup.exe",
     ] {
-        assert_eq!(pin_for_backup(image, &pins), None);
+        assert_eq!(resolve_pin(image, &pins, || None), None);
     }
 }
 unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
@@ -1604,10 +1676,12 @@ impl Dock {
     unsafe fn windows(&self) -> Vec<(String, String, HWND)> {
         let mut v: Vec<(String, String, HWND)> = vec![];
         EnumWindows(Some(collect), &mut v as *mut _ as _);
-        for (key, path, _) in &mut v {
-            if let Some(pin) = pin_for_backup(path, &self.apps[..self.n]) {
-                key.clear();
-                key.push_str(pin);
+        for (key, path, hwnd) in &mut v {
+            if let Some(pin) = resolve_pin(path, &self.apps[..self.n], || launch_image(*hwnd)) {
+                if key != pin {
+                    key.clear();
+                    key.push_str(pin);
+                }
             }
         }
         v
