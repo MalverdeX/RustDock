@@ -538,6 +538,66 @@ impl App {
         Self::new(&name, p, &name, p)
     }
 }
+// Some updaters rename a live executable before replacing it. Windows can
+// report that backup path until the process exits. Only trust a sibling of
+// an existing pin, never a similarly named executable from another folder.
+fn backup_target(path: &str) -> Option<&str> {
+    let (original, suffix) = path.rsplit_once('.')?;
+    if !original
+        .get(original.len().checked_sub(4)?..)?
+        .eq_ignore_ascii_case(".exe")
+    {
+        return None;
+    }
+    let suffix = suffix.to_ascii_lowercase();
+    (matches!(suffix.as_str(), "old" | "bak" | "backup")
+        || suffix
+            .strip_suffix("-backup")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains(['\\', '/'])))
+    .then_some(original)
+}
+fn pin_for_backup<'a>(path: &str, pins: &'a [App]) -> Option<&'a str> {
+    let exe = backup_target(path)?;
+    pins.iter()
+        .find(|a| {
+            [a.path.as_str(), a.source.as_str()]
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(exe))
+        })
+        .map(|a| a.key.as_str())
+}
+#[test]
+fn backup_window_belongs_to_its_original_pin() {
+    let original = r"C:\Apps\Voice.exe";
+    let app = App::with_raster(
+        "Voice",
+        original,
+        "voice",
+        original,
+        null_mut(),
+        Raster {
+            src: vec![],
+            cache: Default::default(),
+        },
+    );
+    let pins = [app];
+    for image in [
+        r"C:\Apps\Voice.exe.voice-backup",
+        r"c:\APPS\VOICE.EXE.BAK",
+        r"C:\Apps\Voice.exe.old",
+    ] {
+        assert_eq!(pin_for_backup(image, &pins), Some("voice"));
+    }
+    for image in [
+        r"C:\Other\Voice.exe.voice-backup",
+        r"C:\Apps\Voice.exe",
+        r"C:\Apps\Voice.exe.helper.exe",
+        r"C:\Apps\Voice.exe.tmp",
+        r"C:\Apps\Voice.exe.backup.exe",
+    ] {
+        assert_eq!(pin_for_backup(image, &pins), None);
+    }
+}
 unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
     if IsWindowVisible(h) == 0
         || GetWindowTextLengthW(h) == 0
@@ -1541,9 +1601,19 @@ impl Dock {
             ),
         );
     }
-    unsafe fn refresh(&mut self) {
+    unsafe fn windows(&self) -> Vec<(String, String, HWND)> {
         let mut v: Vec<(String, String, HWND)> = vec![];
         EnumWindows(Some(collect), &mut v as *mut _ as _);
+        for (key, path, _) in &mut v {
+            if let Some(pin) = pin_for_backup(path, &self.apps[..self.n]) {
+                key.clear();
+                key.push_str(pin);
+            }
+        }
+        v
+    }
+    unsafe fn refresh(&mut self) {
+        let v = self.windows();
         self.origins
             .retain(|h, _| v.iter().any(|(_, _, handle)| *handle as usize == *h));
         self.pending = false;
@@ -2311,8 +2381,7 @@ impl Dock {
     unsafe fn activate(&mut self, i: usize) {
         let a = &self.apps[i];
         let fg = GetForegroundWindow();
-        let mut current: Vec<(String, String, HWND)> = vec![];
-        EnumWindows(Some(collect), &mut current as *mut _ as _);
+        let current = self.windows();
         let mut wins = current
             .iter()
             .filter(|(k, _, _)| *k == a.key)
@@ -2746,7 +2815,15 @@ fn main() {
             let report = d
                 .apps
                 .iter()
-                .map(|a| format!("{} {} {}", a.key, usable(&a.raster.src), a.source))
+                .map(|a| {
+                    format!(
+                        "{} {} windows={} {}",
+                        a.key,
+                        usable(&a.raster.src),
+                        a.wins.len(),
+                        a.source
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let _ = fs::write("icon-report.txt", report);
