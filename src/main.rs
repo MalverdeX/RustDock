@@ -42,28 +42,26 @@ fn stem(p: &str) -> String {
         .to_string()
 }
 unsafe fn try_open(path: &str) -> bool {
-    ShellExecuteW(
-        null_mut(),
-        null(),
-        w(path).as_ptr(),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    ) as usize
-        > 32
+    let file = w(path);
+    let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+    info.cbSize = std::mem::size_of_val(&info) as u32;
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpFile = file.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&mut info) != 0
+}
+#[test]
+fn missing_executable_returns_failure() {
+    let missing = std::env::temp_dir()
+        .join(format!("rustdock-missing-{}", std::process::id()))
+        .join("missing.exe");
+    assert!(!missing.exists());
+    assert!(!unsafe { try_open(&missing.to_string_lossy()) });
 }
 unsafe fn run(path: &str) {
     if !try_open(path) {
-        launch_error();
+        PostThreadMessageW(GetCurrentThreadId(), WM_APP + 22, 0, 0);
     }
-}
-unsafe fn launch_error() {
-    MessageBoxW(
-        null_mut(),
-        w("No se pudo abrir este acceso. Puedes quitarlo y arrastrar el nuevo al Dock.").as_ptr(),
-        w("RustDock").as_ptr(),
-        MB_ICONWARNING,
-    );
 }
 // Cache premultiplied pixels and area-filter each animation size only once.
 struct Raster {
@@ -1649,6 +1647,7 @@ struct Dock {
     visible: bool,
     quick: bool,
     reveal_until: Instant,
+    launch_notice: Option<Instant>,
     zoom_at: Instant,
     checking: Instant,
     watching: bool,
@@ -2118,7 +2117,9 @@ impl Dock {
             }
         } else if let Some(i) = self.hot {
             if i < self.apps.len() && self.apps[i].launching.is_none() {
-                c.label(self.center(i), 5, &self.apps[i].title, self.scale);
+                if self.launch_notice.is_none() {
+                    c.label(self.center(i), 5, &self.apps[i].title, self.scale);
+                }
                 if self.apps[i].wins.len() == 1 {
                     let b = self.close_bounds(i);
                     self.paint_cross(c, b);
@@ -2126,6 +2127,9 @@ impl Dock {
             }
         }
 
+        if self.launch_notice.is_some() {
+            c.label(c.width / 2, 5, "No se pudo abrir el acceso", self.scale);
+        }
         let u = c.width - pad - self.tail();
         let v = |x: i32| (x as f32 * self.scale).round() as i32;
         let fg = if self.light { 0x0035281c } else { 0x00fffaf6 };
@@ -2289,6 +2293,10 @@ impl Dock {
         active
     }
     unsafe fn tick(&mut self, p: POINT) {
+        if self.launch_notice.is_some_and(|t| Instant::now() >= t) {
+            self.launch_notice = None;
+            self.dirty = true;
+        }
         let part = self.status_part(p);
         let hot = self.pin_cross(p).or_else(|| self.pin_at(p));
         if hot != self.pin_hot {
@@ -2877,6 +2885,7 @@ fn main() {
             visible: false,
             quick: false,
             reveal_until: Instant::now(),
+            launch_notice: None,
             zoom_at: Instant::now(),
             checking: Instant::now(),
             watching: false,
@@ -3090,6 +3099,14 @@ fn main() {
                 if d.quick || d.pending {
                     d.tick(p);
                 }
+                continue;
+            }
+            if msg.message == WM_APP + 22 {
+                let until = Instant::now() + std::time::Duration::from_secs(3);
+                d.launch_notice = Some(until);
+                d.reveal_until = d.reveal_until.max(until);
+                d.dirty = true;
+                d.tick(p);
                 continue;
             }
             if msg.message == WM_APP + 35 {
@@ -3363,7 +3380,7 @@ fn main() {
                             d.launch(i);
                         }
                     }
-                    m if m == WM_APP + 22 => launch_error(),
+
                     m if m == WM_APP + 1 => {
                         if msg.wParam == WM_DROPFILES as usize {
                             d.files(msg.lParam as HDROP);
