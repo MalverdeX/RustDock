@@ -19,9 +19,15 @@ Un dock para Windows 11 x64 escrito en Rust. Reúne accesos, ventanas abiertas, 
 
 La compatibilidad de la bandeja y las animaciones depende de la versión de Windows, las características de la aplicación y sus permisos. El acceso a las aplicaciones protegidas puede estar limitado.
 
-## Actualizar y quitar
+## Instalación manual y desinstalación
 
 Sal de RustDock desde el menú contextual antes de instalar otra versión. El instalador conserva las preferencias y no requiere administrador. Si necesitas recuperar la barra, abre Ejecutar con Win + R y ejecuta `"%LOCALAPPDATA%\RustDock\RustDock.exe" --exit`. Para quitarlo, desactiva el arranque automático, sal del dock y elimina su acceso de Inicio y la carpeta `%LOCALAPPDATA%\RustDock` si ya no necesitas tus preferencias.
+
+## Actualizaciones desde la aplicación
+
+Desde la versión 1.10.0, usa **Clic derecho en el dock → Buscar actualizaciones**. Si hay una versión más reciente, el botón muestra su número. Elige **Actualizar** para descargarla y reiniciar las aplicaciones que estaban activas. **Más tarde** conserva tu versión actual. Si usas una edición anterior a 1.10.0, instala esta versión manualmente una vez.
+
+Mientras se usa la aplicación, un proceso temporal consulta la última versión estable de GitHub cada 12 horas. La consulta manual se puede hacer en cualquier momento. No se envían listas, archivos personales ni ajustes. El actualizador compara el tamaño y la huella SHA-256 con los metadatos de GitHub antes de abrir el instalador. Esa comprobación depende de la seguridad del repositorio y no sustituye una firma del editor.
 
 ## Desarrollo
 
@@ -30,6 +36,14 @@ En Windows x64 con Rust estable, Cargo, las herramientas de compilación de Wind
 El dock usa Win32, DWM y Core Audio. El instalador de usuario es C#. Se incluye una adaptación del componente rf-tray de [RustyFiles](https://github.com/gelenmedya/rustyfiles), de Özer Güzel, bajo [licencia MIT](rf-tray/LICENSE). Consulta [los avisos de terceros](THIRD-PARTY.txt).
 
 También puedes probar [RustWall](https://github.com/MalverdeX/RustWall) para usar videos de fondo.
+
+### Publicar una actualización
+
+1. Incrementa la versión de `Cargo.toml` con tres componentes numéricos. Actualiza `Cargo.lock` y confirma los cambios en Git.
+2. Ejecuta `.\build.ps1` y prueba `.\dist\Instalar-RustDock.exe --check`. La compilación asigna la misma versión al actualizador.
+3. Crea un borrador de GitHub Release con la etiqueta `vX.Y.Z` correspondiente al commit. Adjunta `Instalar-RustDock.exe` y `SHA256SUMS.txt` desde `dist`. Conserva el nombre exacto del instalador.
+4. Publica la release estable como la más reciente. Los commits, borradores y versiones preliminares no activan actualizaciones.
+5. Comprueba el archivo público ejecutando `.\dist\Actualizador.exe --verify`. La prueba descarga y verifica el instalador publicado sin ejecutarlo. El código de salida esperado es 0.
 
 ## Licencia
 

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "RustDock"
-version = "1.9.1"
+version = "1.10.0"
 dependencies = [
  "rf-tray",
  "windows 0.58.0",

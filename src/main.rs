@@ -8,6 +8,7 @@ mod menu;
 mod motion;
 mod session;
 mod tray;
+mod updates;
 use std::{
     env, fs,
     mem::{size_of, zeroed},
@@ -2398,6 +2399,17 @@ impl Dock {
         add(0, "", false);
         add(15, "Barra de Windows", self.native);
         add(13, "Iniciar con Windows", startup().exists());
+        let available = read("update-version.txt");
+        let version = available.trim();
+        let label = if version.starts_with('v')
+            && version.len() < 20
+            && version[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            format!("Actualizar a {version}")
+        } else {
+            "Buscar actualizaciones".to_owned()
+        };
+        add(17, &label, false);
         add(14, "Salir de RustDock", false);
         let action = menu::popup(self, p, &rows);
         if action == 0 {
@@ -2431,6 +2443,17 @@ impl Dock {
                     if self.native { "visible" } else { "hidden" },
                 );
                 taskbars(!self.native);
+            }
+            17 => {
+                if !updates::launch(false) {
+                    MessageBoxW(
+                        self.h,
+                        w("No se encontró el actualizador. Reinstala RustDock desde GitHub.")
+                            .as_ptr(),
+                        w("RustDock").as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
             }
             13 => toggle_start(),
             14 => PostQuitMessage(0),
@@ -2831,6 +2854,7 @@ fn main() {
         }
         d.refresh();
         d.tick(p);
+        let mut next_update = Instant::now() + std::time::Duration::from_secs(30);
         let mut clock = clock::Clock::new(h);
         let mut tray = tray::Tray::new(h);
         let watch = events::Watch::start(h);
@@ -3066,6 +3090,7 @@ fn main() {
             if msg.hwnd == h {
                 match msg.message {
                     WM_TIMER => {
+                        updates::poll(&mut next_update);
                         tray.tick(&mut d, p);
                         if waiting_for_shell && !FindWindowW(tray_class.as_ptr(), null()).is_null()
                         {

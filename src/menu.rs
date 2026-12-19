@@ -16,7 +16,7 @@ fn clicked(rows: &[Row], down: Option<usize>, up: Option<usize>) -> i32 {
 fn click_uses_the_same_enabled_row_on_press_and_release() {
     for prefix in [0usize, 3, 6, 15] {
         let mut rows = vec![(1, String::new(), false); prefix];
-        for id in [0, 4, 5, 6, 7, 8, 9, 0, 16, 10, 11, 12, 0, 15, 13, 14] {
+        for id in [0, 4, 5, 6, 7, 8, 9, 0, 16, 10, 11, 12, 0, 15, 13, 17, 14] {
             rows.push((id, String::new(), false));
         }
         for row in [24, 32, 40, 48, 56] {
@@ -46,6 +46,7 @@ fn icon(id: usize) -> &'static str {
         8 => "\u{e7b3}",
         9 => "\u{e737}",
         10 | 11 | 12 | 16 => "\u{e740}",
+        17 => "\u{e895}",
         13 => "\u{e768}",
         14 => "\u{e7e8}",
         15 => "\u{e80f}",
