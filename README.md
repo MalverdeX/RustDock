@@ -30,3 +30,7 @@ En Windows x64 con Rust estable, Cargo, las herramientas de compilación de Wind
 El dock usa Win32, DWM y Core Audio. El instalador de usuario es C#. Se incluye una adaptación del componente rf-tray de [RustyFiles](https://github.com/gelenmedya/rustyfiles), de Özer Güzel, bajo [licencia MIT](rf-tray/LICENSE). Consulta [los avisos de terceros](THIRD-PARTY.txt).
 
 También puedes probar [RustWall](https://github.com/MalverdeX/RustWall) para usar videos de fondo.
+
+## Licencia
+
+El código propio de RustDock se distribuye bajo la [licencia MIT](LICENSE). Puedes usarlo, modificarlo y redistribuirlo conservando el aviso de copyright y el texto de la licencia. Los componentes de terceros conservan sus licencias originales.
