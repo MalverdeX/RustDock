@@ -3189,8 +3189,7 @@ fn main() {
                 break;
             }
             GetCursorPos(&mut p);
-            if msg.hwnd == island.hwnd && msg.message == WM_LBUTTONUP {
-                island.click(&d, msg.pt);
+            if msg.hwnd == island.hwnd && island.pointer(&d, &msg) {
                 continue;
             }
             if msg.hwnd == island.hwnd && msg.message == WM_APP + 35 {

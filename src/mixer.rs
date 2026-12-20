@@ -66,72 +66,40 @@ impl Mixer {
             return;
         }
         let mut rows = BTreeMap::new();
-        let result = (|| -> windows::core::Result<()> {
-            let devices: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let endpoints = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..endpoints.GetCount()? {
-                let Ok(dev) = endpoints.Item(i) else { continue };
-                let Ok(manager) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                    continue;
-                };
-                let Ok(list) = manager.GetSessionEnumerator() else {
-                    continue;
-                };
-                for j in 0..list.GetCount().unwrap_or(0) {
-                    let Ok(session) = list.GetSession(j) else {
-                        continue;
-                    };
-                    if session.GetState().ok() == Some(AudioSessionStateExpired) {
-                        continue;
+        let result = sessions(|pid, sys, vol, level, mute, _| {
+            let key = if sys {
+                "~system".to_string()
+            } else {
+                path(pid).unwrap_or_else(|| format!("Proceso {pid}"))
+            };
+            let row = rows.entry(key.clone()).or_insert_with(|| {
+                let name = if sys {
+                    "Sonidos del sistema".into()
+                } else {
+                    match stem(&key).as_str() {
+                        "RustWallPlayer" => "RustWall".into(),
+                        "azahar" => "Azahar".into(),
+                        _ => stem(&key),
                     }
-                    let (Ok(ctrl), Ok(vol)) = (
-                        session.cast::<IAudioSessionControl2>(),
-                        session.cast::<ISimpleAudioVolume>(),
-                    ) else {
-                        continue;
-                    };
-                    let (Ok(level), Ok(mute)) = (vol.GetMasterVolume(), vol.GetMute()) else {
-                        continue;
-                    };
-                    let pid = ctrl.GetProcessId().unwrap_or(0);
-                    let sys = ctrl.IsSystemSoundsSession().0 == 0;
-                    let key = if sys {
-                        "~system".to_string()
-                    } else {
-                        path(pid).unwrap_or_else(|| format!("Proceso {pid}"))
-                    };
-                    let row = rows.entry(key.clone()).or_insert_with(|| {
-                        let name = if sys {
-                            "Sonidos del sistema".into()
-                        } else {
-                            match stem(&key).as_str() {
-                                "RustWallPlayer" => "RustWall".into(),
-                                "azahar" => "Azahar".into(),
-                                _ => stem(&key),
-                            }
-                        };
-                        let icon = if let Some(old) = self.rows.iter().find(|r| r.key == key) {
-                            old.icon.clone()
-                        } else {
-                            image(&key)
-                        };
-                        Row {
-                            key,
-                            name,
-                            icon,
-                            vol: vec![],
-                            level: 0,
-                            mute: true,
-                        }
-                    });
-                    row.level = row.level.max((level * 100.).round() as i32);
-                    row.mute &= mute.as_bool();
-                    row.vol.push(vol);
+                };
+                let icon = if let Some(old) = self.rows.iter().find(|r| r.key == key) {
+                    old.icon.clone()
+                } else {
+                    image(&key)
+                };
+                Row {
+                    key,
+                    name,
+                    icon,
+                    vol: vec![],
+                    level: 0,
+                    mute: true,
                 }
-            }
-            Ok(())
-        })();
+            });
+            row.level = row.level.max((level * 100.).round() as i32);
+            row.mute &= mute;
+            row.vol.push(vol);
+        });
         self.failed = result.is_err();
         self.rows = rows.into_values().collect();
         self.page = self.page.min(self.rows.len().saturating_sub(1) / COUNT);
@@ -391,4 +359,117 @@ fn isolated_volume_and_mute() {
         click(40);
         assert!(!vol.GetMute().unwrap().as_bool());
     }
+}
+
+unsafe fn sessions(
+    mut visit: impl FnMut(u32, bool, ISimpleAudioVolume, f32, bool, bool),
+) -> windows::core::Result<()> {
+    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let endpoints = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+    for i in 0..endpoints.GetCount()? {
+        let Ok(dev) = endpoints.Item(i) else { continue };
+        let Ok(manager) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            continue;
+        };
+        let Ok(list) = manager.GetSessionEnumerator() else {
+            continue;
+        };
+        for j in 0..list.GetCount().unwrap_or(0) {
+            let Ok(session) = list.GetSession(j) else {
+                continue;
+            };
+            if session.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let (Ok(ctrl), Ok(vol)) = (
+                session.cast::<IAudioSessionControl2>(),
+                session.cast::<ISimpleAudioVolume>(),
+            ) else {
+                continue;
+            };
+            let (Ok(level), Ok(mute)) = (vol.GetMasterVolume(), vol.GetMute()) else {
+                continue;
+            };
+            let pid = ctrl.GetProcessId().unwrap_or(0);
+            let sys = ctrl.IsSystemSoundsSession().0 == 0;
+            visit(
+                pid,
+                sys,
+                vol,
+                level,
+                mute.as_bool(),
+                session.GetState().ok() == Some(AudioSessionStateActive),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct PlayerVolume {
+    source: String,
+    handles: Vec<ISimpleAudioVolume>,
+}
+impl PlayerVolume {
+    pub unsafe fn refresh(&mut self, source: &str) -> Option<u8> {
+        self.handles.clear();
+        self.source = source.to_owned();
+        if source.is_empty() {
+            return None;
+        }
+        let mut active = false;
+        let mut level = 0.;
+        let _ = sessions(|pid, sys, vol, n, mute, playing| {
+            if sys || pid == 0 || (!playing && active) {
+                return;
+            }
+            let Some(file) = path(pid) else { return };
+            let exe = stem(&file);
+            if !island::source_matches(source, &exe)
+                && !(source.contains('!') && package_matches(pid, source))
+            {
+                return;
+            }
+            if playing && !active {
+                self.handles.clear();
+                active = true;
+                level = 0.;
+            }
+            self.handles.push(vol);
+            if !mute {
+                level = f32::max(level, n);
+            }
+        });
+        (!self.handles.is_empty()).then_some((level * 100.).round() as u8)
+    }
+    pub unsafe fn set(&self, source: &str, n: u8) {
+        if source != self.source {
+            return;
+        }
+        for v in &self.handles {
+            if v.SetMasterVolume(n.min(100) as f32 / 100., null()).is_ok()
+                && n > 0
+                && v.GetMute().is_ok_and(|m| m.as_bool())
+            {
+                let _ = v.SetMute(false, null());
+            }
+        }
+    }
+}
+unsafe fn package_matches(pid: u32, id: &str) -> bool {
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let mut n = 512;
+    let ok = windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId(
+        h,
+        &mut n,
+        buf.as_mut_ptr(),
+    );
+    CloseHandle(h);
+    ok == 0
+        && (2..=512).contains(&n)
+        && String::from_utf16_lossy(&buf[..n as usize - 1]).eq_ignore_ascii_case(id)
 }
