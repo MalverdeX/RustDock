@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Quota {
+    pub working: bool,
     pub remaining: u8,
     pub observed: u64,
     pub reset: u64,
@@ -72,6 +73,7 @@ fn event(line: &[u8]) -> Option<Quota> {
     }
     let (observed, local) = timestamp(json["timestamp"].as_str()?)?;
     Some(Quota {
+        working: false,
         remaining: (100. - used).round() as u8,
         observed,
         reset: week["resets_at"].as_u64()?,
@@ -120,12 +122,15 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-pub fn read() -> Option<Quota> {
-    let base = std::env::var_os("CODEX_HOME")
+fn base_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("CODEX_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE").map(|v| std::path::PathBuf::from(v).join(".codex"))
-        })?;
+        })
+}
+pub fn read() -> Option<Quota> {
+    let base = base_dir()?;
     let mut files = Vec::new();
     recent(&base.join("sessions"), 3, &mut files);
     files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -145,4 +150,101 @@ fn weekly_only() {
     assert_eq!(q.observed, 1797787455);
     assert!(event(sample.replace("10080", "300").as_bytes()).is_none());
     assert!(event(sample.replace("codex", "other").as_bytes()).is_none());
+}
+
+// Activity is inferred from local turn boundaries, not from the quota delta.
+// Ignore stale sessions if Codex exited before writing the completion event.
+fn activity(bytes: &[u8]) -> Option<bool> {
+    for line in bytes.rsplit(|b| *b == b'\n') {
+        if !line.starts_with(b"{") {
+            continue;
+        }
+        let prefix = String::from_utf8_lossy(&line[..line.len().min(180)]);
+        let Some((_, kind)) = prefix.split_once(r#""type":"event_msg","payload":{"type":""#) else {
+            continue;
+        };
+        match kind.split('"').next()? {
+            "task_started" | "turn_started" => return Some(true),
+            "task_complete" | "turn_complete" | "turn_aborted" | "task_aborted" => {
+                return Some(false)
+            }
+            _ => {}
+        }
+    }
+    None
+}
+#[derive(Default)]
+pub struct Tracker {
+    files: Vec<(SystemTime, std::path::PathBuf)>,
+    scanned: u64,
+    states: std::collections::HashMap<std::path::PathBuf, (u64, bool)>,
+}
+impl Tracker {
+    pub fn working(&mut self) -> bool {
+        let time = now();
+        if self.scanned == 0 || time.abs_diff(self.scanned) >= 5 {
+            self.files.clear();
+            if let Some(root) = base_dir() {
+                recent(&root.join("sessions"), 3, &mut self.files);
+            }
+            self.files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            self.files.truncate(4);
+            self.states
+                .retain(|p, _| self.files.iter().any(|(_, path)| path == p));
+            self.scanned = time;
+        }
+        for (_, path) in &self.files {
+            let Ok(mut file) = fs::File::open(path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else { continue };
+            if !meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|a| a.as_secs() < 180)
+            {
+                continue;
+            }
+            let state = self.states.entry(path.clone()).or_default();
+            let end = meta.len();
+            if state.0 != end {
+                let start = if state.0 > end || state.0 == 0 {
+                    end.saturating_sub(2 * 1024 * 1024)
+                } else {
+                    state
+                        .0
+                        .saturating_sub(256)
+                        .max(end.saturating_sub(2 * 1024 * 1024))
+                };
+                let mut buf = Vec::new();
+                if file.seek(SeekFrom::Start(start)).is_err()
+                    || file.take(end - start).read_to_end(&mut buf).is_err()
+                {
+                    continue;
+                }
+                state.1 = activity(&buf).unwrap_or(state.1);
+                state.0 = end;
+            }
+            if state.1 {
+                return true;
+            }
+        }
+        false
+    }
+}
+#[test]
+fn turn_activity() {
+    let begin = br#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    assert_eq!(activity(begin), Some(true));
+    for end in ["task_complete", "turn_aborted"] {
+        let mut bytes = begin.to_vec();
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(
+            String::from_utf8_lossy(begin)
+                .replace("task_started", end)
+                .as_bytes(),
+        );
+        assert_eq!(activity(&bytes), Some(false));
+    }
 }

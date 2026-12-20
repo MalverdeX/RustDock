@@ -122,6 +122,7 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
     let mut counters = Counters::default();
     let mut expanded = false;
     let mut latest = None;
+    let mut tracker = quota::Tracker::default();
     let mut refresh = Instant::now();
     while let Ok(req) = rx.recv() {
         let mut data = Data::default();
@@ -141,6 +142,9 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
             refresh = Instant::now() + Duration::from_secs(30);
         }
         data.quota = latest.filter(|q| q.reset > quota::now());
+        if let Some(q) = data.quota.as_mut() {
+            q.working = tracker.working();
+        }
         if manager.is_none() {
             manager = Manager::RequestAsync().and_then(|a| a.get()).ok()
         }
@@ -803,8 +807,19 @@ impl Island {
                 );
             }
             if let Some(q) = self.data.quota {
-                let col = if q.remaining < 15 { 0xffb085 } else { mint };
-                p.card((14 + x) as f32, 214., 380., 48., 16., 0.);
+                let col = if q.working {
+                    0xff9c9f
+                } else if q.remaining < 15 {
+                    0xffb085
+                } else {
+                    mint
+                };
+                if q.working {
+                    p.rect((14 + x) as f32, 214., 380., 48., 16., 0xe74b59, 0.19, 0.);
+                    p.rect((14 + x) as f32, 214., 380., 48., 16., 0xff8994, 0.32, 0.95);
+                } else {
+                    p.card((14 + x) as f32, 214., 380., 48., 16., 0.);
+                }
                 p.label(
                     28 + x,
                     216,
@@ -817,7 +832,9 @@ impl Island {
                     p.fg,
                 );
                 let age = quota::now().saturating_sub(q.observed);
-                let label = if age >= 86400 {
+                let label = if q.working {
+                    format!("En curso · {:02}:{:02}", q.hour, q.minute)
+                } else if age >= 86400 {
                     format!("Hace {} d", age / 86400)
                 } else {
                     format!("Lectura {:02}:{:02}", q.hour, q.minute)

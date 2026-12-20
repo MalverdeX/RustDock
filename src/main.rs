@@ -724,6 +724,9 @@ struct Surface {
 }
 impl Surface {
     unsafe fn new(width: i32, height: i32) -> Self {
+        Self::try_new(width, height).expect("dock surface")
+    }
+    unsafe fn try_new(width: i32, height: i32) -> Option<Self> {
         let dc = CreateCompatibleDC(null_mut());
         let mut bi: BITMAPINFO = zeroed();
         bi.bmiHeader = BITMAPINFOHEADER {
@@ -736,16 +739,24 @@ impl Surface {
         };
         let mut data = null_mut();
         let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut data, null_mut(), 0);
-        assert!(!data.is_null());
+        if data.is_null() || bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
         let old = SelectObject(dc, bmp);
-        Self {
+        if old.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self {
             dc,
             bmp,
             old,
             data: data as _,
             width,
             height,
-        }
+        })
     }
     unsafe fn clear(&self) {
         GdiFlush();
@@ -1609,7 +1620,7 @@ struct Dock {
     pins: Vec<rf_tray::trayhost::TrayIcon>,
     pin_hot: Option<usize>,
     flight: Option<flight::Flight>,
-    origins: std::collections::HashMap<usize, RECT>,
+    origins: std::collections::HashMap<usize, std::rc::Rc<flight::Shot>>,
     status: Status,
     part: u8,
     status_hover: [f32; 6],
@@ -1689,8 +1700,11 @@ impl Dock {
     }
     unsafe fn refresh(&mut self) {
         let v = self.windows();
-        self.origins
-            .retain(|h, _| v.iter().any(|(_, _, handle)| *handle as usize == *h));
+        self.origins.retain(|h, shot| {
+            shot.fresh(*h as HWND)
+                && IsIconic(*h as HWND) != 0
+                && v.iter().any(|(_, _, handle)| *handle as usize == *h)
+        });
         self.pending = false;
         let prev = self.apps.len();
         let handle = GetForegroundWindow();
@@ -2253,7 +2267,7 @@ impl Dock {
             self.dirty = true;
         }
         let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-        if self.follow && m != self.monitor && self.grab.is_none() {
+        if self.follow && m != self.monitor && self.grab.is_none() && self.flight.is_none() {
             self.monitor = m;
             self.edge.anchor = None;
             self.hide_preview();
@@ -2356,11 +2370,13 @@ impl Dock {
         if reveal {
             self.away = now;
         }
-        let want = !full
-            && (!self.auto
-                || Instant::now() < self.reveal_until
-                || reveal
-                || (self.visible && self.away.elapsed().as_millis() < 260));
+        let pinned = self.visible && (self.flight.is_some() || near || keep || self.grab.is_some());
+        let want = pinned
+            || !full
+                && (!self.auto
+                    || Instant::now() < self.reveal_until
+                    || reveal
+                    || (self.visible && self.away.elapsed().as_millis() < 260));
         if want != self.visible {
             self.toggle(want);
         }
