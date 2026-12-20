@@ -35,6 +35,7 @@ pub struct Gallery {
     pressed: Option<Target>,
     seen: Option<Instant>,
     pub source: Option<usize>,
+    pub explicit: bool,
 }
 fn grid(n: usize, w: i32, h: i32, s: f32) -> (usize, usize, i32, i32) {
     let mut cols = n.min((w / (225. * s) as i32).max(1) as usize);
@@ -54,6 +55,9 @@ impl Gallery {
     }
     pub unsafe fn clear(&mut self, window: HWND) {
         if self.active() {
+            if GetCapture() == window {
+                ReleaseCapture();
+            }
             ShowWindow(window, SW_HIDE);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         }
@@ -179,6 +183,15 @@ impl Gallery {
             GWLP_USERDATA,
             self.surface.as_ref().unwrap().dc as isize,
         );
+        SetWindowPos(
+            window,
+            HWND_TOPMOST,
+            self.left,
+            self.top,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
         self.render(window, light, true);
         SetWindowPos(
             window,
@@ -195,9 +208,26 @@ impl Gallery {
     unsafe fn render(&mut self, window: HWND, light: bool, register: bool) {
         let capacity = self.capacity();
         let c = self.surface.as_ref().unwrap();
-        let bg = if light { 0xffedf2f8 } else { 0xff1d2026 };
-        let fg = if light { 0x00332920 } else { 0x00faf8f5 };
-        c.fill(0, 0, c.width, c.height, 0, bg);
+        let ui = control::Paint::new(c, 1., light);
+        let fg = ui.fg;
+        c.fill(
+            0,
+            0,
+            c.width,
+            c.height,
+            0,
+            if light { 0xffe1e8f7 } else { 0xff1b2030 },
+        );
+        ui.rect(
+            0.,
+            0.,
+            c.width as f32,
+            c.height as f32,
+            self.head as f32 * 0.42,
+            ui.sub,
+            0.33,
+            1.,
+        );
         let head = self.head;
         for (idx, item) in self.cards.iter_mut().enumerate() {
             if register && item.thumb != 0 {
@@ -214,51 +244,43 @@ impl Gallery {
             let red = selected && self.hover.unwrap().close;
             let a = self.cell - 8;
             let b = self.row - 8;
-            c.fill(
-                x + 4,
-                y + 4,
-                a,
-                b,
-                10,
-                if selected {
-                    0xff39baff
-                } else if light {
-                    0xffd3dce7
-                } else {
-                    0xff424852
-                },
+            ui.card(
+                (x + 4) as f32,
+                (y + 4) as f32,
+                a as f32,
+                b as f32,
+                head as f32 * 0.37,
+                if selected { 1. } else { 0. },
             );
-            c.fill(
-                x + 6,
-                y + 6,
-                a - 4,
-                b - 4,
-                9,
-                if light { 0xffffffff } else { 0xff2a2f37 },
-            );
-            c.write_text(
+            ui.label(
                 x + 14,
                 y + 4,
                 a - head - 12,
                 head,
-                head * 42 / 100,
-                &item.title,
+                head * 44 / 100,
+                600,
                 false,
+                &item.title,
                 fg,
-                true,
             );
-            let close_x = x + self.cell - 4 - head;
-            if red {
-                c.fill(close_x + 2, y + 6, head - 4, head - 4, 7, 0xffce3545);
-            }
-            c.text(
-                close_x + 2,
-                y + 6,
-                head - 4,
-                head - 4,
-                head * 40 / 100,
-                "\u{e711}",
-                true,
+            let cx = (x + self.cell - 4 - head / 2) as f32;
+            let cy = (y + 4 + head / 2) as f32;
+            let r = head as f32 * 0.34;
+            ui.rect(
+                cx - r,
+                cy - r,
+                r * 2.,
+                r * 2.,
+                r,
+                if red { 0xdf3952 } else { fg },
+                if red { 1. } else { 0.09 },
+                0.,
+            );
+            ui.symbol(
+                25,
+                cx,
+                cy,
+                head as f32 * 0.5,
                 if red { 0xffffff } else { fg },
             );
             let left = x + 10;
@@ -304,7 +326,17 @@ impl Gallery {
                 }
             }
             if item.thumb == 0 {
-                c.text(left, top, w, h, head * 38 / 100, "Abrir ventana", false, fg);
+                ui.label(
+                    left,
+                    top,
+                    w,
+                    h,
+                    head * 40 / 100,
+                    400,
+                    true,
+                    "Abrir ventana",
+                    fg,
+                );
             }
         }
         if self.cards.len() > capacity {
@@ -322,6 +354,23 @@ impl Gallery {
         }
         InvalidateRect(window, null(), 0);
         UpdateWindow(window);
+    }
+    // Exercise hit testing and selection without activating or closing real windows.
+    pub unsafe fn verify(&mut self, window: HWND, light: bool) -> (usize, usize) {
+        let visible = self.capacity().min(self.cards.len());
+        for slot in 0..visible {
+            let p = POINT {
+                x: self.left + 8 + (slot % self.cols) as i32 * self.cell + self.cell / 2,
+                y: self.top + 8 + (slot / self.cols) as i32 * self.row + self.row / 2,
+            };
+            assert_eq!(WindowFromPoint(p), window);
+            self.input(window, WM_LBUTTONDOWN, p, 0, light);
+            let pick = self.input(window, WM_LBUTTONUP, p, 0, light).unwrap();
+            assert_eq!(pick.hwnd, self.cards[slot].h);
+            assert_eq!(pick.pid, self.cards[slot].pid);
+            assert!(!pick.close);
+        }
+        (visible, self.cards.iter().filter(|c| c.thumb != 0).count())
     }
     pub unsafe fn input(
         &mut self,
@@ -442,6 +491,10 @@ fn three_native_windows_have_independent_targets() {
             };
             assert_eq!(g.target(pt).unwrap().hwnd, *h);
             assert!(!g.target(pt).unwrap().close);
+            assert!(g.input(dest, WM_LBUTTONDOWN, pt, 0, false).is_none());
+            let picked = g.input(dest, WM_LBUTTONUP, pt, 0, false).unwrap();
+            assert_eq!(picked.hwnd, *h);
+            assert!(!picked.close);
             assert_eq!(g.target(close).unwrap().hwnd, *h);
             assert!(g.target(close).unwrap().close);
         }

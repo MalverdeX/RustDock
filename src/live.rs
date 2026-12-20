@@ -122,14 +122,13 @@ impl Live {
             net: connections().ok(),
         }
     }
-    pub fn speaker(&self) -> &'static str {
+    pub fn speaker(&self) -> i32 {
         match self.sound {
-            None => "\u{e783}",
-            Some((_, true)) => "\u{e74f}",
-            Some((0, _)) => "\u{e992}",
-            Some((1..=33, _)) => "\u{e993}",
-            Some((34..=66, _)) => "\u{e994}",
-            _ => "\u{e995}",
+            None | Some((_, true)) => 15,
+            Some((0, false)) => 27,
+            Some((1..=33, false)) => 16,
+            Some((34..=66, false)) => 5,
+            _ => 17,
         }
     }
     pub fn volume(&self) -> String {
@@ -146,17 +145,18 @@ impl Live {
     pub fn online(&self) -> bool {
         self.net.is_some_and(|n| n.route != Link::Offline)
     }
-    pub fn signal(&self) -> &'static str {
-        let Some(n) = self.net else { return "\u{e9ce}" };
+    pub fn signal(&self) -> i32 {
+        let Some(n) = self.net else { return 26 };
         match n.route {
-            Link::Ethernet => "\u{e839}",
-            Link::Other => "\u{e774}",
-            Link::Offline => "\u{eb5e}",
-            Link::Wifi => match n.bars {
-                Some(0 | 1) => "\u{e872}",
-                Some(2) => "\u{e873}",
-                Some(3) => "\u{e874}",
-                _ => "\u{e701}",
+            Link::Ethernet => 2,
+            Link::Other => 26,
+            Link::Offline if n.cable => 2,
+            Link::Offline if n.bars.is_none() => 26,
+            _ => match n.bars {
+                Some(0) => 21,
+                Some(1) => 22,
+                Some(2 | 3) => 23,
+                _ => 24,
             },
         }
     }
@@ -250,7 +250,7 @@ fn distinguish_link_and_internet() {
     n.record(Link::Ethernet, true, 255, true);
     l.net = Some(n);
     assert_eq!(l.network(), "Ethernet · Con internet");
-    assert_eq!(l.signal(), "\u{e839}");
+    assert_eq!(l.signal(), 2);
     n.record(Link::Wifi, true, 4, false);
     l.net = Some(n);
     assert_eq!(l.access(), "Internet por LAN");

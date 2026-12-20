@@ -105,6 +105,19 @@ impl Motion {
         };
         self.from + (self.goal - self.from) * t
     }
+    pub fn panel_change(&mut self, show: bool) {
+        self.change(show);
+        self.span *= if show { 0.78 } else { 0.76 };
+    }
+    pub fn panel_value(&self) -> f32 {
+        let f = self.fraction();
+        let t = if self.goal > self.from {
+            1. - (1. - f).powi(4)
+        } else {
+            f * f * (3. - 2. * f)
+        };
+        self.from + (self.goal - self.from) * t
+    }
     pub fn change(&mut self, show: bool) {
         self.from = self.value();
         self.goal = if show { 1. } else { 0. };
@@ -140,12 +153,29 @@ pub unsafe fn present(
     anchor: i32,
     drop: i32,
 ) {
-    let k = if menu {
+    present_scaled(c, h, x, y, p, menu, anchor, drop, false);
+}
+pub unsafe fn present_scaled(
+    c: &Surface,
+    h: HWND,
+    x: i32,
+    y: i32,
+    p: f32,
+    menu: bool,
+    anchor: i32,
+    drop: i32,
+    panel: bool,
+) {
+    let k = if panel {
+        0.90 + 0.10 * p
+    } else if menu {
         0.78 + 0.22 * p
     } else {
         0.17 + 0.83 * p
     };
-    let ky = if menu {
+    let ky = if panel {
+        k
+    } else if menu {
         0.48 + 0.52 * p
     } else {
         0.32 + 0.68 * p
@@ -191,7 +221,12 @@ pub unsafe fn present(
         &BLENDFUNCTION {
             BlendOp: 0,
             BlendFlags: 0,
-            SourceConstantAlpha: (255. * p.clamp(0., 1.).sqrt()) as u8,
+            SourceConstantAlpha: (255.
+                * if panel {
+                    p.clamp(0., 1.)
+                } else {
+                    p.clamp(0., 1.).sqrt()
+                }) as u8,
             AlphaFormat: 1,
         },
         ULW_ALPHA,
@@ -208,4 +243,37 @@ fn transitions() {
     m.start -= std::time::Duration::from_secs(1);
     assert_eq!(m.value(), 0.);
     assert_eq!(mix(0xff112233, 0xff112233, 131), 0xff112233);
+}
+
+// Interpolate premultiplied colors with both pages anchored above the dock.
+// Keep their text at native resolution for the whole transition.
+pub unsafe fn change_page(old: &Surface, new: &Surface, h: HWND, x: i32, bottom: i32, t: f32) {
+    let u = t * t * (3. - 2. * t);
+    let height = (old.height as f32 + (new.height - old.height) as f32 * u).round() as i32;
+    let frame = Surface::new(new.width, height);
+    let w = new.width as usize;
+    let amount = (256. * u).round() as u32;
+    for y in 0..height {
+        let line = |s: &Surface| {
+            let j = (s.height - height + y).clamp(0, s.height - 1);
+            s.data.add(j as usize * w)
+        };
+        let a = line(old);
+        let b = line(new);
+        let dest = frame.data.add(y as usize * w);
+        for i in 0..w {
+            let from = if y < height - old.height {
+                0
+            } else {
+                *a.add(i)
+            };
+            let to = if y < height - new.height {
+                0
+            } else {
+                *b.add(i)
+            };
+            *dest.add(i) = mix(from, to, amount);
+        }
+    }
+    frame.show(h, x, bottom - height);
 }

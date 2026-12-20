@@ -3,6 +3,45 @@ use rf_tray::{
     tray_wire::{click::HostEvent, Point},
     trayhost::{ClickRequest, TrayHost, TrayIcon},
 };
+// The grid is shared by drawing, pointer routing and drag targets.
+const PAGE: usize = 25;
+fn columns(n: usize) -> usize {
+    match n {
+        0..=3 | 5 | 6 | 9 => 3,
+        4 | 7 | 8 | 11 | 12 | 16 => 4,
+        _ => 5,
+    }
+}
+fn center(n: usize, slot: usize, width: i32, step: i32) -> (i32, i32) {
+    let cols = columns(n);
+    let row = slot / cols;
+    let used = (n - row * cols).min(cols);
+    (
+        (width - used as i32 * step) / 2 + (slot % cols) as i32 * step + step / 2,
+        step + row as i32 * step + step / 2,
+    )
+}
+#[test]
+fn grid_stays_centered() {
+    for n in 1..=PAGE {
+        for step in [49, 58, 73, 87, 116] {
+            let width = (columns(n) as i32 * step + step / 2).max(step * 4);
+            for i in 0..n {
+                let (x, y) = center(n, i, width, step);
+                assert!(x >= step / 2 && x <= width - step / 2 && y >= step);
+                for j in 0..i {
+                    let (a, b) = center(n, j, width, step);
+                    assert!((x - a).abs() >= step || (y - b).abs() >= step)
+                }
+            }
+            let first = (n - 1) / columns(n) * columns(n);
+            assert!(
+                (center(n, first, width, step).0 + center(n, n - 1, width, step).0 - width).abs()
+                    <= 2
+            );
+        }
+    }
+}
 pub struct Tray {
     keys: Vec<String>,
     ghost: HWND,
@@ -15,6 +54,13 @@ pub struct Tray {
     icons: Vec<TrayIcon>,
     rect: RECT,
     hot: Option<usize>,
+    zoom: [f32; PAGE],
+    changed: Instant,
+    motion: motion::Motion,
+    surface: Option<Surface>,
+    moving: bool,
+    anchor: i32,
+    animate: bool,
     down: Option<(u64, u32)>,
     step: i32,
     page: usize,
@@ -43,6 +89,13 @@ impl Tray {
             icons: vec![],
             rect: zeroed(),
             hot: None,
+            zoom: [0.; PAGE],
+            changed: Instant::now(),
+            motion: motion::Motion::new(),
+            surface: None,
+            moving: false,
+            anchor: 0,
+            animate: false,
             down: None,
             step: 48,
             page: 0,
@@ -50,10 +103,90 @@ impl Tray {
             last: None,
         }
     }
+    fn begin(&mut self) {
+        self.hot = None;
+        self.zoom.fill(0.);
+        self.animate = motion::enabled();
+        self.open = true;
+        self.motion.panel_change(true);
+    }
     pub unsafe fn close(&mut self) {
+        if !self.open {
+            return;
+        }
         self.open = false;
+        self.hot = None;
         self.down = None;
-        ShowWindow(self.h, SW_HIDE);
+        self.motion.panel_change(false);
+        self.present();
+    }
+    pub fn animating(&self) -> bool {
+        self.moving
+            || self.open
+                && self.zoom.iter().enumerate().any(|(i, z)| {
+                    *z != if self.hot == Some(self.page * PAGE + i) {
+                        1.
+                    } else {
+                        0.
+                    }
+                })
+    }
+    pub unsafe fn frame(&mut self, d: &Dock) {
+        let now = Instant::now();
+        let f = if self.animate {
+            1. - (-25. * (now - self.changed).as_secs_f32().min(0.033)).exp()
+        } else {
+            1.
+        };
+        self.changed = now;
+        let mut dirty = false;
+        if self.open {
+            for (i, z) in self.zoom.iter_mut().enumerate() {
+                let goal = if self.hot == Some(self.page * PAGE + i) {
+                    1.
+                } else {
+                    0.
+                };
+                if *z != goal {
+                    *z += f * (goal - *z);
+                    if (*z - goal).abs() < 0.012 {
+                        *z = goal
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.draw(d)
+        } else if self.moving {
+            self.present()
+        }
+    }
+    unsafe fn present(&mut self) {
+        self.moving = self.motion.fraction() < 1.;
+        if !self.open && !self.moving {
+            ShowWindow(self.h, SW_HIDE);
+            self.surface = None;
+            return;
+        }
+        if let Some(c) = &self.surface {
+            if self.moving {
+                motion::present_scaled(
+                    c,
+                    self.h,
+                    self.rect.left,
+                    self.rect.top,
+                    self.motion.panel_value(),
+                    true,
+                    self.anchor,
+                    14,
+                    true,
+                );
+            } else {
+                c.show(self.h, self.rect.left, self.rect.top);
+            }
+            ShowWindow(self.h, SW_SHOWNOACTIVATE);
+        }
     }
     pub unsafe fn toggle(&mut self, d: &mut Dock) {
         if self.open {
@@ -64,8 +197,7 @@ impl Tray {
             self.host = TrayHost::start(Default::default()).ok();
         }
         self.page = 0;
-        self.hot = None;
-        self.open = true;
+        self.begin();
         self.refresh(d);
     }
     unsafe fn refresh(&mut self, d: &mut Dock) {
@@ -94,19 +226,36 @@ impl Tray {
         }
         d.dirty = true;
         self.page = self.page.min(self.icons.len().saturating_sub(1) / 25);
-        self.hot = None;
+        if self
+            .hot
+            .is_some_and(|i| i >= self.icons.len() || i / PAGE != self.page)
+        {
+            self.hot = None;
+        }
         if self.open {
             self.draw(d);
         }
     }
+    fn count(&self) -> usize {
+        self.icons.len().saturating_sub(self.page * PAGE).min(PAGE)
+    }
+    fn cell(&self, i: usize) -> (i32, i32) {
+        center(
+            self.count(),
+            i % PAGE,
+            self.rect.right - self.rect.left,
+            self.step,
+        )
+    }
     fn hit(&self, p: POINT) -> Option<usize> {
-        let x = p.x - self.rect.left - self.step / 4;
-        let y = p.y - self.rect.top - self.step;
-        if x < 0 || y < 0 || x >= 5 * self.step || y >= 5 * self.step {
+        if !self.open {
             return None;
         }
-        let i = self.page * 25 + (y / self.step * 5 + x / self.step) as usize;
-        (i < self.icons.len()).then_some(i)
+        let half = self.step * 46 / 100;
+        (0..self.count()).map(|i| i + self.page * PAGE).find(|&i| {
+            let (cx, cy) = self.cell(i);
+            (p.x - self.rect.left - cx).abs() <= half && (p.y - self.rect.top - cy).abs() <= half
+        })
     }
     pub unsafe fn tick(&mut self, d: &mut Dock, p: POINT) {
         if self.down.is_some() {
@@ -169,20 +318,34 @@ impl Tray {
         }
         let hot = self.hit(p);
         if hot != self.hot {
+            if !self.animating() {
+                self.changed = Instant::now();
+            }
             self.hot = hot;
             self.draw(d);
         }
     }
     unsafe fn draw(&mut self, d: &Dock) {
-        let s = (46. * d.scale.clamp(0.85, 2.)).round() as i32;
-        self.step = s;
-        let width = 5 * s + s / 2;
-        let height = (self.icons.len().clamp(1, 25).div_ceil(5) as i32 + 1) * s + s / 4;
-        let x = (d.left + d.canvas.width - d.margin() - d.step() / 3 - d.tail()
-            + (18. * d.scale) as i32
-            - width / 2)
-            .clamp(d.area.left, (d.area.right - width).max(d.area.left));
-        let y = d.bottom - d.bar - height - 10;
+        let n = self.count();
+        let cols = columns(n);
+        let rows = n.max(1).div_ceil(cols);
+        let logical_width = (cols as i32 * 58 + 28).max(224);
+        let logical_height = 58 + rows as i32 * 58 + 40;
+        let k = d
+            .scale
+            .clamp(0.85, 2.)
+            .min((d.bottom - d.bar - d.area.top - 18) as f32 / logical_height as f32)
+            .min((d.area.right - d.area.left) as f32 / logical_width as f32)
+            .max(0.5);
+        let v = |n: i32| (n as f32 * k).round() as i32;
+        self.step = v(58);
+        let width = v(logical_width);
+        let height = v(logical_height);
+        let anchor = d.left + d.canvas.width - d.margin() - d.step() / 3 - d.tail()
+            + (18. * d.scale).round() as i32;
+        let x = (anchor - width / 2).clamp(d.area.left, (d.area.right - width).max(d.area.left));
+        let y = d.bottom - d.bar - height - v(12);
+        self.anchor = (anchor - x).clamp(0, width);
         self.rect = RECT {
             left: x,
             top: y,
@@ -191,83 +354,107 @@ impl Tray {
         };
         let c = Surface::new(width, height);
         c.clear();
-        c.fill(0, 0, width, height, s / 3, 0xff657489);
-        c.fill(
-            1,
-            1,
-            width - 2,
-            height - 2,
-            s / 3,
-            if d.light { 0xfff4f7fc } else { 0xff1b2028 },
-        );
-        let label = self
-            .hot
-            .and_then(|i| self.icons.get(i))
-            .map(|i| {
-                if i.tip.trim().is_empty() {
-                    i.owner_exe.clone()
-                } else {
-                    i.tip.lines().next().unwrap_or("").to_string()
-                }
-            })
-            .unwrap_or_else(|| format!("Iconos ocultos  ·  {}", self.icons.len()));
-        let fg = if d.light { 0x302010 } else { 0xfbf8f2 };
-        c.write_text(
-            s / 2,
-            0,
-            width - s,
-            s,
-            s * 30 / 100,
-            &label,
+        let ui = control::Paint::new(&c, k, d.light);
+        ui.backdrop();
+        ui.symbol(10, 30., 30., 20., ui.accent);
+        ui.label(
+            51,
+            12,
+            logical_width - 105,
+            36,
+            16,
+            600,
             false,
-            fg,
-            true,
+            "Iconos ocultos",
+            ui.fg,
         );
-        if self.icons.is_empty() {
-            c.text(
-                0,
+        let count = if self.icons.len() > PAGE {
+            format!("{}/{}", self.page + 1, self.icons.len().div_ceil(PAGE))
+        } else {
+            self.icons.len().to_string()
+        };
+        let badge = if count.len() > 2 { 42 } else { 30 };
+        let left = logical_width - 16 - badge;
+        ui.rect(
+            left as f32,
+            18.,
+            badge as f32,
+            24.,
+            12.,
+            ui.accent,
+            0.15,
+            0.,
+        );
+        ui.label(left, 18, badge, 24, 13, 600, true, &count, ui.accent);
+        if n == 0 {
+            ui.symbol(19, logical_width as f32 / 2., 85., 27., ui.sub);
+        }
+        for i in self.page * PAGE..self.page * PAGE + n {
+            let item = &self.icons[i];
+            let (cx, cy) = self.cell(i);
+            let z = self.zoom[i % PAGE];
+            let size = 49. + 4. * z;
+            let lift = 1.5 * z;
+            ui.card(
+                cx as f32 / k - size / 2.,
+                cy as f32 / k - size / 2. - lift,
+                size,
+                size,
+                16. + z,
+                z,
+            );
+            let s = v(50) + (6. * k * z).round() as i32;
+            picture(
+                &c,
+                item,
+                cx - s / 2,
+                cy - s / 2 - (lift * k).round() as i32,
                 s,
-                width,
-                s,
-                s / 4,
-                if self.host.is_some() {
-                    if d.pins.is_empty() {
-                        "Esperando iconos…"
-                    } else {
-                        "Suelta aquí para ocultar"
-                    }
-                } else {
-                    "Bandeja no disponible"
-                },
-                false,
-                fg,
+                d.light,
             );
         }
-        for (i, item) in self.icons.iter().enumerate().skip(self.page * 25).take(25) {
-            let l = s / 4 + (i % 5) as i32 * s;
-            let t = s + (i % 25 / 5) as i32 * s;
-            let bg = if d.light {
-                if self.hot == Some(i) {
-                    0xffcce7ff
-                } else {
-                    0xffe3ebf5
-                }
-            } else if self.hot == Some(i) {
-                0xff394f64
+        let label = if self.host.is_none() {
+            "Bandeja no disponible".into()
+        } else if self.drag && self.from_pin {
+            "Suelta aquí para ocultar".into()
+        } else if n == 0 {
+            if d.pins.is_empty() {
+                "Sin iconos ocultos".into()
             } else {
-                0xff282f39
-            };
-            c.fill(l + 2, t + 2, s - 4, s - 4, s / 5, bg);
-            picture(&c, item, l, t, s, bg, fg);
-        }
-        if env::args().any(|v| v == "--tray-check") {
-            c.snapshot("tray.ppm");
-        }
-        c.show(self.h, x, y);
-        ShowWindow(self.h, SW_SHOWNOACTIVATE);
+                "Arrastra aquí para ocultar".into()
+            }
+        } else if let Some(item) = self.hot.and_then(|i| self.icons.get(i)) {
+            item.tip
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| stem(&item.owner_exe))
+        } else if self.icons.len() > PAGE {
+            "Usa la rueda para cambiar de página".into()
+        } else {
+            "Arrastra al dock para anclar".into()
+        };
+        ui.label(
+            12,
+            logical_height - 36,
+            logical_width - 24,
+            26,
+            13,
+            400,
+            true,
+            &label,
+            if self.hot.is_some() { ui.fg } else { ui.sub },
+        );
+        self.surface = Some(c);
+        self.present();
     }
     pub unsafe fn input(&mut self, d: &mut Dock, m: &MSG) {
         let p = m.pt;
+        if m.hwnd == self.h && !self.open && self.down.is_none() {
+            return;
+        }
         match m.message {
             WM_MOUSEMOVE => {
                 if self.down.is_some() {
@@ -277,6 +464,11 @@ impl Tray {
                 }
             }
             WM_MOUSEWHEEL => {
+                if self.down.is_some() {
+                    return;
+                }
+                self.hot = None;
+                self.zoom.fill(0.);
                 self.page = self
                     .page
                     .saturating_add_signed(if (m.wParam >> 16) as i16 > 0 { -1 } else { 1 });
@@ -386,9 +578,10 @@ impl Tray {
                     events.push(i);
                     self.page = j / 25;
                     self.draw(d);
+                    let (cx, cy) = self.cell(j);
                     m.pt = POINT {
-                        x: self.rect.left + self.step / 2 + (j % 5) as i32 * self.step,
-                        y: self.rect.top + self.step * 3 / 2 + (j % 25 / 5) as i32 * self.step,
+                        x: self.rect.left + cx,
+                        y: self.rect.top + cy,
                     };
                     m.message = if i == 60 {
                         WM_LBUTTONDOWN
@@ -402,7 +595,7 @@ impl Tray {
             }
             std::thread::sleep(std::time::Duration::from_millis(22));
         }
-        self.open = true;
+        self.begin();
         self.refresh(d);
         if let Some(j) = self
             .icons
@@ -414,9 +607,10 @@ impl Tray {
             let mut m: MSG = zeroed();
             m.hwnd = self.h;
             m.message = WM_LBUTTONDOWN;
+            let (cx, cy) = self.cell(j);
             m.pt = POINT {
-                x: self.rect.left + self.step / 2 + (j % 5) as i32 * self.step,
-                y: self.rect.top + self.step * 3 / 2 + (j % 25 / 5) as i32 * self.step,
+                x: self.rect.left + cx,
+                y: self.rect.top + cy,
             };
             self.input(d, &m);
             m.pt = POINT {
@@ -479,33 +673,144 @@ impl Tray {
         }
         Shell_NotifyIconW(NIM_DELETE, &n);
         self.refresh(d);
+        self.begin();
+        self.refresh(d);
+        for i in 0..self.count() {
+            let (x, y) = self.cell(i);
+            assert_eq!(
+                self.hit(POINT {
+                    x: self.rect.left + x,
+                    y: self.rect.top + y
+                }),
+                Some(i)
+            );
+        }
+        for light in [false, true] {
+            d.light = light;
+            self.hot = None;
+            self.zoom.fill(0.);
+            self.draw(d);
+            self.surface.as_ref().unwrap().strip_snapshot(
+                if light {
+                    "tray-light.pam"
+                } else {
+                    "tray-dark.pam"
+                },
+                self.rect.bottom - self.rect.top,
+            );
+        }
+        if self.count() > 0 {
+            self.hot = Some(self.page * PAGE);
+            for _ in 0..60 {
+                self.frame(d);
+                if !self.animating() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+            assert_eq!(self.zoom[0], 1.);
+        }
         fs::write("tray-test.txt",format!("added {added} events {events:?} taskbar visible {visible} icons {} images {} host {}",self.icons.len(),self.icons.iter().filter(|v|v.image.is_some()).count(),self.host.is_some())).unwrap();
         self.close();
+        for _ in 0..60 {
+            self.frame(d);
+            if !self.animating() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(6));
+        }
+        assert_eq!(IsWindowVisible(self.h), 0);
     }
 }
 
 fn key_of(item: &TrayIcon) -> String {
     format!("{:?}", item.stable_key())
 }
-unsafe fn picture(c: &Surface, item: &TrayIcon, l: i32, t: i32, s: i32, bg: u32, fg: u32) {
-    let width = c.width;
-    if let Some(pic) = &item.image {
-        let n = s / 2;
+unsafe fn picture(c: &Surface, item: &TrayIcon, l: i32, t: i32, s: i32, light: bool) {
+    let n = (s * 57 / 100).max(1);
+    let offset = (s - n) / 2;
+    if (item.owner_exe.eq_ignore_ascii_case("chatgpt.exe")
+        || item.tip.eq_ignore_ascii_case("chatgpt"))
+        && chat_mark(c, l + offset, t + offset, n, light)
+    {
+        return;
+    }
+    // Use the executable resource for low-resolution static app logos. Retain
+    // live indicators and badges when the tray image changes.
+    thread_local! {static CACHE:std::cell::RefCell<std::collections::HashMap<(u32,u64),(u64,Option<std::rc::Rc<Raster>>)>>=Default::default();}
+    let key = (item.owner_pid, item.id.0);
+    let hash = item.image.as_ref().map_or(0, |pic| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pic.bgra.hash(&mut h);
+        h.finish()
+    });
+    if item.image.as_ref().is_none_or(|p| p.width < n as u32)
+        && !item.owner_exe.to_lowercase().contains("battery")
+    {
+        let logo = CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if map.len() > 64 {
+                map.clear();
+            }
+            let (first, logo) = map.entry(key).or_insert_with(|| {
+                (
+                    hash,
+                    mixer::path(item.owner_pid).and_then(|p| mixer::image(&p)),
+                )
+            });
+            if *first != hash {
+                *logo = None;
+            }
+            logo.clone()
+        });
+        if let Some(r) = logo {
+            r.draw(c, l + offset, t + offset, n);
+            return;
+        }
+    }
+    if let Some(pic) = item.image.as_ref().filter(|p| {
+        p.width > 0 && p.height > 0 && p.bgra.len() >= 4 * p.width as usize * p.height as usize
+    }) {
+        // Bilinear sampling in premultiplied space avoids dark transparent edges.
+        let axis = |z: i32, size: u32| {
+            let u =
+                (((z as f32 + 0.5) * size as f32 / n as f32) - 0.5).clamp(0., (size - 1) as f32);
+            let a = u as usize;
+            (a, (a + 1).min(size as usize - 1), u - a as f32)
+        };
         for yy in 0..n {
+            let (y0, y1, fy) = axis(yy, pic.height);
             for xx in 0..n {
-                let j = 4
-                    * ((yy as u32 * pic.height / n as u32) * pic.width
-                        + xx as u32 * pic.width / n as u32) as usize;
-                let a = pic.bgra[j + 3] as u32;
-                let mut pixel = 0xff000000;
-                for k in 0..3 {
-                    pixel |=
-                        ((pic.bgra[j + k] as u32 * a + ((bg >> (k * 8)) & 255) * (255 - a) + 127)
-                            / 255)
-                            << (k * 8);
+                let (x0, x1, fx) = axis(xx, pic.width);
+                let (x, y) = (l + offset + xx, t + offset + yy);
+                if x < 0 || x >= c.width || y < 0 || y >= c.height {
+                    continue;
                 }
-                *c.data
-                    .add(((t + s / 4 + yy) * width + l + s / 4 + xx) as usize) = pixel;
+                let dst = c.data.add((y * c.width + x) as usize);
+                let bg = *dst;
+                let mut rgb = [0f32; 3];
+                let mut coverage = 0.;
+                for (x, y, weight) in [
+                    (x0, y0, (1. - fx) * (1. - fy)),
+                    (x1, y0, fx * (1. - fy)),
+                    (x0, y1, (1. - fx) * fy),
+                    (x1, y1, fx * fy),
+                ] {
+                    let j = 4 * (y * pic.width as usize + x);
+                    let alpha = pic.bgra[j + 3] as f32 / 255.;
+                    coverage += weight * alpha;
+                    for k in 0..3 {
+                        rgb[k] += weight
+                            * (pic.bgra[j + k] as f32 * alpha
+                                + ((bg >> (8 * k)) & 255) as f32 * (1. - alpha));
+                    }
+                }
+                let a = (bg >> 24) as f32;
+                *dst = rgb.iter().enumerate().fold(
+                    ((a + (255. - a) * coverage).round() as u32) << 24,
+                    |p, (i, v)| p | ((v.round() as u32) << (8 * i)),
+                );
             }
         }
     } else {
@@ -517,7 +822,7 @@ unsafe fn picture(c: &Surface, item: &TrayIcon, l: i32, t: i32, s: i32, bg: u32,
             s / 3,
             &item.owner_exe.chars().take(2).collect::<String>(),
             false,
-            fg,
+            if light { 0x302010 } else { 0xffffff },
         );
     }
 }
@@ -568,16 +873,19 @@ impl Dock {
                 (false, true) => 0xff394f64,
                 _ => 0xff252d3c,
             };
-            c.fill(l + 1, mid - s / 2, s - 2, s, s / 4, bg);
-            picture(
-                c,
-                item,
-                l,
-                mid - s / 2,
-                s,
+            let p = control::Paint::new(c, 1., self.light);
+            let side = (s - 2).max(1) as f32;
+            p.rect(
+                (l + 1) as f32,
+                mid as f32 - side / 2.,
+                side,
+                side,
+                side * 0.5,
                 bg,
-                if self.light { 0x302010 } else { 0xffffff },
+                1.,
+                0.,
             );
+            picture(c, item, l, mid - s / 2, s, self.light);
             if hot {
                 let name = item
                     .tip
@@ -594,6 +902,7 @@ impl Dock {
                         name
                     },
                     self.scale,
+                    self.light,
                 );
                 self.paint_cross(c, self.pin_bounds(i));
             }
@@ -603,7 +912,16 @@ impl Dock {
 impl Tray {
     pub unsafe fn close_pin(&self, d: &Dock, i: usize) {
         let item = &d.pins[i];
-        if !terminate_owner(item.hwnd_handle() as HWND, item.owner_pid, &item.owner_exe) {
+        let hwnd = item.hwnd_handle() as HWND;
+        let pid = item.owner_pid;
+        let name = mixer::path(pid)
+            .and_then(|p| {
+                Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| item.owner_exe.clone());
+        if !terminate_owner(hwnd, pid, &name) && !ask_close(hwnd, pid) {
             MessageBoxW(d.h,w("No se pudo cerrar la aplicación. Puede estar protegida o requerir permisos adicionales.").as_ptr(),w("RustDock").as_ptr(),MB_ICONWARNING);
         }
     }
@@ -634,7 +952,7 @@ impl Tray {
         self.drag = true;
         d.away = Instant::now();
         if self.from_pin && !self.open {
-            self.open = true;
+            self.begin();
             self.draw(d);
         }
         let Some(item) = self.icons.iter().chain(&d.pins).find(|i| i.id.0 == id) else {
@@ -643,13 +961,28 @@ impl Tray {
         let s = self.step;
         let c = Surface::new(s, s);
         c.clear();
-        let bg = if self.over_dock(d, p) || self.from_pin && PtInRect(&self.rect, p) != 0 {
-            0xff215e86
-        } else {
-            0xff384252
-        };
-        c.fill(0, 0, s, s, s / 4, bg);
-        picture(&c, item, 0, 0, s, bg, 0xffffff);
+        let paint = control::Paint::new(&c, 1., d.light);
+        let size = s as f32;
+        let ok = self.over_dock(d, p) || self.from_pin && PtInRect(&self.rect, p) != 0;
+        paint.rect(
+            1.,
+            1.,
+            size - 2.,
+            size - 2.,
+            size * 0.32,
+            if d.light { 0xe7f3ff } else { 0x1b2539 },
+            0.95,
+            0.,
+        );
+        paint.card(
+            1.,
+            1.,
+            size - 2.,
+            size - 2.,
+            size * 0.32,
+            if ok { 1. } else { 0. },
+        );
+        picture(&c, item, 0, 0, s, d.light);
         c.show(self.ghost, p.x - s / 2, p.y - s / 2);
         ShowWindow(self.ghost, SW_SHOWNOACTIVATE);
     }
@@ -725,4 +1058,108 @@ unsafe fn terminate_owner(hwnd: HWND, pid: u32, exe: &str) -> bool {
         };
     CloseHandle(handle);
     ok
+}
+
+// UAC is requested only for a user-initiated close. Bind the request to the
+// same window, process and creation time. Never target a service or a tree.
+unsafe fn identity(hwnd: HWND, pid: u32) -> Option<(u64, String)> {
+    let mut owner = 0;
+    if pid <= 4
+        || pid == GetCurrentProcessId()
+        || GetWindowThreadProcessId(hwnd, &mut owner) == 0
+        || owner != pid
+    {
+        return None;
+    }
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return None;
+    }
+    let mut times: [FILETIME; 4] = zeroed();
+    let mut critical = 1;
+    let ok = GetProcessTimes(
+        h,
+        &mut times[0],
+        &mut times[1],
+        &mut times[2],
+        &mut times[3],
+    ) != 0
+        && IsProcessCritical(h, &mut critical) != 0
+        && critical == 0;
+    let path = mixer::path(pid);
+    CloseHandle(h);
+    if !ok {
+        return None;
+    }
+    let path = path?.to_lowercase();
+    if Path::new(&path).starts_with(env::var("SystemRoot").ok()?.to_lowercase()) {
+        return None;
+    }
+    let exe = Path::new(&path).file_name()?.to_str()?.to_string();
+    if exe == "argus-service.exe" || exe == "rustdock.exe" {
+        return None;
+    }
+    Some((
+        ((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64,
+        exe,
+    ))
+}
+pub unsafe fn ask_close(hwnd: HWND, pid: u32) -> bool {
+    let Some((time, _)) = identity(hwnd, pid) else {
+        return false;
+    };
+    let Ok(app) = env::current_exe() else {
+        return false;
+    };
+    let args = format!("--close-window {} {} {}", hwnd as usize, pid, time);
+    let rc = ShellExecuteW(
+        null_mut(),
+        w("runas").as_ptr(),
+        w(&app.to_string_lossy()).as_ptr(),
+        w(&args).as_ptr(),
+        null(),
+        SW_SHOWNORMAL,
+    );
+    rc as isize > 32 || GetLastError() == ERROR_CANCELLED
+}
+pub unsafe fn close_window() {
+    let mut args = env::args().skip(2);
+    let (Some(id), Some(pid), Some(stamp)) = (
+        args.next().and_then(|a| a.parse::<usize>().ok()),
+        args.next().and_then(|a| a.parse::<u32>().ok()),
+        args.next().and_then(|a| a.parse::<u64>().ok()),
+    ) else {
+        return;
+    };
+    let hwnd = id as HWND;
+    let Some((time, exe)) = identity(hwnd, pid) else {
+        return;
+    };
+    if time != stamp {
+        return;
+    }
+    let ok = if exe == "argus-admin.exe" {
+        terminate_owner(hwnd, pid, &exe)
+    } else {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+    };
+    if !ok {
+        MessageBoxW(
+            null_mut(),
+            w("Windows no permitió cerrar esta ventana.").as_ptr(),
+            w("RustDock").as_ptr(),
+            MB_ICONWARNING,
+        );
+    }
+}
+pub unsafe fn close_app(hwnd: HWND, pid: u32) -> bool {
+    if let Some((_, exe)) = identity(hwnd, pid) {
+        if exe == "argus-admin.exe" {
+            return terminate_owner(hwnd, pid, &exe) || ask_close(hwnd, pid);
+        }
+    }
+    if request_close(hwnd, pid) {
+        return true;
+    }
+    GetLastError() == ERROR_ACCESS_DENIED && ask_close(hwnd, pid)
 }

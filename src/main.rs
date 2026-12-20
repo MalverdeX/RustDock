@@ -1,12 +1,15 @@
 #![windows_subsystem = "windows"]
 mod clock;
+mod control;
 mod events;
 mod flight;
 mod gallery;
 mod live;
 mod menu;
+mod mixer;
 mod motion;
 mod session;
+mod strip;
 mod tray;
 mod updates;
 use std::{
@@ -388,23 +391,26 @@ fn companion(exe: &str) -> Option<String> {
     }
     None
 }
+unsafe fn chat_mark(c: &Surface, x: i32, y: i32, size: i32, light: bool) -> bool {
+    thread_local! {
+        static MARKS:[Option<Raster>;2]=["ChatGPT-dark.png","ChatGPT-light.png"].map(|file|unsafe{
+            let (handle,image)=candidate(icon(&root().join("Links").join(file).to_string_lossy()))?;
+            DestroyIcon(handle);
+            Some(image)
+        });
+    }
+    MARKS.with(|marks| {
+        marks[light as usize].as_ref().is_some_and(|mark| {
+            let pad = (size / 32).max(1);
+            mark.draw(c, x + pad, y + pad, size - 2 * pad);
+            true
+        })
+    })
+}
 impl App {
     unsafe fn draw_icon(&self, c: &Surface, x: i32, y: i32, size: i32, light: bool) {
         if self.key == "chatgpt" {
-            thread_local! {
-                static MARKS:[Option<Raster>;2]=["ChatGPT-dark.png","ChatGPT-light.png"].map(|file|unsafe{
-                    let (handle,image)=candidate(icon(&root().join("Links").join(file).to_string_lossy()))?;
-                    DestroyIcon(handle);
-                    Some(image)
-                });
-            }
-            if MARKS.with(|marks| {
-                marks[light as usize].as_ref().is_some_and(|mark| {
-                    let pad = (size / 32).max(1);
-                    mark.draw(c, x + pad, y + pad, size - 2 * pad);
-                    true
-                })
-            }) {
+            if chat_mark(c, x, y, size, light) {
                 return;
             }
             c.fill(x, y, size, size, size / 4, 0xfff7f9fb);
@@ -763,7 +769,7 @@ impl Surface {
             }
         }
     }
-    unsafe fn label(&self, x: i32, y: i32, title: &str, scale: f32) {
+    unsafe fn label(&self, x: i32, y: i32, title: &str, scale: f32, light: bool) {
         let text = w(title);
         let font = CreateFontW(
             -(14. * scale) as i32,
@@ -786,29 +792,41 @@ impl Surface {
         SetTextColor(self.dc, 0xffffff);
         let mut sz: SIZE = zeroed();
         GetTextExtentPoint32W(self.dc, text.as_ptr(), text.len() as i32 - 1, &mut sz);
-        let a = (sz.cx + 28).min(self.width - 6);
-        let b = sz.cy + 12;
+        let a = (sz.cx + (30. * scale) as i32).min(self.width - 6);
+        let b = (30. * scale).round() as i32;
         let left = (x - a / 2).clamp(2, self.width - a - 2);
-        self.fill(left, y, a, b, 10, 0xff252739);
-        let mut rect = RECT {
-            left: left + 10,
-            right: left + a - 10,
-            top: y,
-            bottom: y + b,
-        };
-        DrawTextW(
-            self.dc,
-            text.as_ptr(),
-            -1,
-            &mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        let ui = control::Paint::new(self, 1., light);
+        ui.rect(
+            left as f32,
+            y as f32,
+            a as f32,
+            b as f32,
+            b as f32 * 0.5,
+            if light { 0xf1f6ff } else { 0x1d2536 },
+            0.965,
+            0.,
         );
-        GdiFlush();
-        for j in y..y + b {
-            for k in rect.left..rect.right {
-                *self.data.add((j * self.width + k) as usize) |= 0xff000000;
-            }
-        }
+        ui.rect(
+            left as f32,
+            y as f32,
+            a as f32,
+            b as f32,
+            b as f32 * 0.5,
+            ui.sub,
+            0.32,
+            1.,
+        );
+        ui.label(
+            left + 5,
+            y,
+            a - 10,
+            b,
+            (13.5 * scale).round().max(1.) as i32,
+            600,
+            true,
+            title,
+            ui.fg,
+        );
         SelectObject(self.dc, prev);
         DeleteObject(font);
     }
@@ -922,6 +940,31 @@ unsafe fn status(live: live::Live) -> Status {
     }
 }
 impl Surface {
+    // Export the composed strip, including alpha, without the space reserved
+    // for app labels and magnification.
+    unsafe fn strip_snapshot(&self, name: &str, bar: i32) {
+        GdiFlush();
+        let pad = 6;
+        let width = self.width;
+        let mut out = format!(
+            "P7\nWIDTH {width}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+            bar + pad * 2
+        )
+        .into_bytes();
+        out.resize(out.len() + (width * pad * 4) as usize, 0);
+        for &pixel in std::slice::from_raw_parts(
+            self.data.add(((self.height - bar) * width) as usize),
+            (width * bar) as usize,
+        ) {
+            let a = pixel >> 24;
+            for shift in [16, 8, 0] {
+                out.push(((((pixel >> shift) & 255) * 255 + a / 2) / a.max(1)).min(255) as u8);
+            }
+            out.push(a as u8);
+        }
+        out.resize(out.len() + (width * pad * 4) as usize, 0);
+        fs::write(name, out).unwrap()
+    }
     unsafe fn snapshot(&self, name: &str) {
         let c = self;
         GdiFlush();
@@ -1025,6 +1068,11 @@ struct Panel {
     tray: Option<Instant>,
     native: bool,
     motion: motion::Motion,
+    mixer: Option<mixer::Mixer>,
+    page: Option<Surface>,
+    transition: Option<(Surface, Instant)>,
+    animate: bool,
+    finishing: bool,
     hover_mix: [f32; 13],
     hover_at: Instant,
     pressed: i32,
@@ -1032,28 +1080,30 @@ struct Panel {
 }
 fn slider_percent(r: RECT, x: i32) -> u8 {
     let width = (r.right - r.left).max(1) as f64;
-    let local = (x - r.left) as f64 * 336. / width;
-    ((local - 90.) * 100. / 212.).round().clamp(0., 100.) as u8
+    let local = (x - r.left) as f64 * control::W as f64 / width;
+    ((local - control::LEFT as f64) * 100. / (control::RIGHT - control::LEFT) as f64)
+        .round()
+        .clamp(0., 100.) as u8
 }
 #[test]
 fn slider_maps_physical_pixels() {
-    for width in [336, 420, 504, 672] {
+    for width in [368, 460, 552, 736] {
         let r = RECT {
             left: -1920,
             right: -1920 + width,
             top: 0,
-            bottom: 354,
+            bottom: control::H,
         };
         for (x, n) in [
             (0, 0),
-            (90, 0),
+            (82, 0),
             (143, 25),
-            (196, 50),
-            (249, 75),
-            (302, 100),
+            (204, 50),
+            (264, 75),
+            (325, 100),
             (370, 100),
         ] {
-            assert_eq!(slider_percent(r, r.left + (x * width + 168) / 336), n);
+            assert_eq!(slider_percent(r, r.left + (x * width + 184) / 368), n);
         }
     }
 }
@@ -1085,6 +1135,11 @@ impl Panel {
             tray: None,
             native: read("windows.txt").trim() == "visible",
             motion: motion::Motion::new(),
+            mixer: None,
+            page: None,
+            transition: None,
+            animate: motion::enabled(),
+            finishing: false,
             hover_mix: [0.; 13],
             hover_at: Instant::now(),
             pressed: -1,
@@ -1092,55 +1147,23 @@ impl Panel {
         }
     }
     fn hit(&self, p: POINT) -> i32 {
-        let x = (p.x - self.rect.left) * 336 / (self.rect.right - self.rect.left).max(1);
-        let y = (p.y - self.rect.top) * 354 / (self.rect.bottom - self.rect.top).max(1);
-        if !(16..320).contains(&x) {
+        if self.mixer.is_some() || p.x < self.rect.left || p.y < self.rect.top {
             return -1;
         }
-        match y {
-            16..=73 => {
-                if x < 254 {
-                    0
-                } else {
-                    1
-                }
-            }
-            86..=155 => {
-                if x < 114 {
-                    2
-                } else if x < 222 {
-                    3
-                } else {
-                    4
-                }
-            }
-            166..=215 => match x {
-                16..=64 => 5,
-                72..=319 => 6,
-                _ => -1,
-            },
-            226..=282 => {
-                if x < 166 {
-                    9
-                } else {
-                    10
-                }
-            }
-            293..=338 => {
-                if x < 166 {
-                    11
-                } else {
-                    12
-                }
-            }
-            _ => -1,
-        }
+        control::hit(
+            (p.x - self.rect.left) * control::W / (self.rect.right - self.rect.left).max(1),
+            (p.y - self.rect.top) * control::H / (self.rect.bottom - self.rect.top).max(1),
+        )
     }
     unsafe fn draw(&mut self, d: &Dock) {
-        let k = d.scale.clamp(0.85, 2.);
+        let k = d
+            .scale
+            .clamp(0.85, 2.)
+            .min((d.bottom - d.bar - d.area.top - 18).max(1) as f32 / control::H as f32)
+            .max(0.55);
         let v = |n: i32| (n as f32 * k).round() as i32;
-        let a = v(336);
-        let b = v(354);
+        let a = v(control::W);
+        let b = v(self.mix_height());
         let x = (d.left + d.canvas.width - a - d.step() / 3)
             .clamp(d.area.left, (d.area.right - a).max(d.area.left));
         let y = d.bottom - d.bar - b - v(12);
@@ -1152,247 +1175,107 @@ impl Panel {
         };
         let c = Surface::new(a, b);
         c.clear();
-        let dark = !d.light;
-        let fg = if dark { 0x00fff9f1 } else { 0x0031261a };
-        let accent = if dark { 0x00ffe199 } else { 0x00965a05 };
-        c.fill(0, 0, a, b, v(25), 0xee637185);
-        c.fill(
-            1,
-            1,
-            a - 2,
-            b - 2,
-            v(25) - 1,
-            if dark { 0xfa1b2028 } else { 0xfaf0f4fc },
-        );
-        c.fill(
-            v(17),
-            v(76),
-            v(302),
-            v(1),
-            0,
-            if dark { 0xff36404d } else { 0xffc7d2df },
-        );
-        let tile = |id, x, y, ww, hh| {
-            let t = self.hover_mix[id as usize].clamp(0., 1.);
-            let blend = |lo: u32, hi: u32| -> u32 {
-                let mut result = 0xff000000;
-                for shift in [0, 8, 16] {
-                    let a = ((lo >> shift) & 255) as f32;
-                    let b = ((hi >> shift) & 255) as f32;
-                    result |= ((a + (b - a) * t).round() as u32) << shift;
-                }
-                result
-            };
-            let dx = (k * t * (ww as f32 * 0.04).min(4.)).round() as i32;
-            let dy = (k * t * hh as f32 * 0.045).round() as i32;
-            c.fill(
-                v(x) - dx,
-                v(y) - dy,
-                v(ww) + 2 * dx,
-                v(hh) + 2 * dy,
-                v(11) + dy,
-                if dark {
-                    blend(0xff282f39, 0xff3a4c5d)
-                } else {
-                    blend(0xffdfe7f3, 0xffc5e5ff)
-                },
-            );
-        };
-        let txt = |id: usize, x, y, a, b, size, s: &str, icon, col| {
-            let t = self.hover_mix[id];
-            let zoom = if icon {
-                0.14
-            } else if size >= 30 {
-                0.025
-            } else {
-                0.055
-            };
-            let dx = (v(a) as f32 * t * 0.03).round() as i32;
-            let dy = (v(b) as f32 * t * 0.04).round() as i32;
-            c.text(
-                v(x) - dx,
-                v(y) - dy,
-                v(a) + 2 * dx,
-                v(b) + 2 * dy,
-                (size as f32 * k * (1. + zoom * t)).round() as i32,
-                s,
-                icon,
-                col,
-            )
-        };
-        txt(0, 16, 15, 97, 54, 32, &self.clock.time, false, fg);
-        txt(0, 120, 19, 118, 20, 14, &self.clock.date, false, fg);
-        txt(0, 120, 42, 118, 18, 12, "Notificaciones", false, accent);
-        tile(1, 264, 19, 50, 48);
-        txt(1, 265, 20, 48, 46, 21, "\u{e713}", true, fg);
-        let network = self.clock.live.network_title();
-        for (id, x, ic, label) in [
-            (2, 16, self.clock.live.signal(), network.as_str()),
-            (3, 120, "\u{e702}", "Bluetooth"),
-            (4, 224, "\u{e945}", "Energía"),
-        ] {
-            tile(id, x, 86, 96, 70);
-            if id == 2 {
-                let color = if self.clock.live.online() {
-                    accent
-                } else if dark {
-                    0x0058bcff
-                } else {
-                    0x000055a0
-                };
-                txt(2, x + 3, 89, 90, 23, 18, ic, true, color);
-                txt(2, x + 2, 112, 92, 19, 13, label, false, fg);
-                txt(
-                    2,
-                    x + 2,
-                    131,
-                    92,
-                    18,
-                    11,
-                    self.clock.live.access(),
-                    false,
-                    color,
-                );
-                continue;
-            }
-            txt(id as usize, x + 4, 93, 88, 29, 21, ic, true, accent);
-            txt(id as usize, x + 2, 125, 92, 22, 14, label, false, fg);
-        }
-        tile(5, 16, 166, 49, 50);
-        txt(5, 17, 167, 47, 48, 19, self.clock.live.speaker(), true, fg);
-        tile(6, 72, 166, 248, 50);
-        let (percent, muted) = self.clock.live.sound.unwrap_or((0, true));
-        let label = match self.clock.live.sound {
-            None => "Sin salida",
-            Some((_, true)) => "Silencio",
-            _ => "Volumen",
-        };
-        txt(6, 84, 169, 64, 19, 12, label, false, fg);
-        txt(
-            6,
-            256,
-            169,
-            53,
-            19,
-            12,
-            &format!("{percent} %"),
-            false,
-            accent,
-        );
-        let track = if dark { 0xff536172 } else { 0xffafc1d6 };
-        let tint = if muted {
-            0xff92a0b0
-        } else if dark {
-            0xff63ceff
+        let paint = control::Paint::new(&c, k, d.light);
+        paint.backdrop();
+        if self.mixer.is_some() {
+            self.mix_draw(&c, k * control::W as f32 / 336., d)
         } else {
-            0xff0878bf
-        };
-        let track_x = v(90);
-        let track_y = v(200);
-        let len = v(302) - track_x;
-        let fill = (len * percent as i32 + 50) / 100;
-        let thick = v(3);
-        c.fill(track_x, track_y - thick, len, 2 * thick, thick, track);
-        if fill > 0 {
-            c.fill(
-                track_x,
-                track_y - thick,
-                fill,
-                2 * thick,
-                thick.min(fill / 2),
-                tint,
-            );
-        }
-        let r = if self.pressed == 6 {
-            v(9)
-        } else {
-            v(7) + (self.hover_mix[6] * k).round() as i32
-        };
-        c.fill(
-            track_x + fill - r,
-            track_y - r,
-            2 * r,
-            2 * r,
-            r,
-            if dark { 0xffecf6ff } else { 0xffffffff },
-        );
-        let inner = r - v(2);
-        c.fill(
-            track_x + fill - inner,
-            track_y - inner,
-            2 * inner,
-            2 * inner,
-            inner,
-            tint,
-        );
-        for (id, x, y, ic, label) in [
-            (
-                9,
-                16,
-                226,
-                "\u{e765}",
-                format!("Teclado · {}", self.clock.lang),
-            ),
-            (10, 172, 226, "\u{e74a}", "Iconos ocultos".into()),
-            (11, 16, 293, "\u{e80f}", "Inicio".into()),
-            (12, 172, 293, "\u{e9e9}", "Ajustes rápidos".into()),
-        ] {
-            let ht = if y == 226 { 56 } else { 45 };
-            tile(id, x, y, 148, ht);
-            txt(id as usize, x + 6, y + 3, 30, ht - 6, 17, ic, true, accent);
-            txt(
-                id as usize,
-                x + 36,
-                y + 3,
-                108,
-                ht - 6,
-                13,
-                &label,
-                false,
-                fg,
-            );
+            self.control(&paint);
         }
         if env::args().any(|x| x == "--check") {
-            if !env::args().any(|x| x == "--check-position") {
-                c.snapshot("panel.ppm");
+            if !env::args().any(|x| x == "--check-position" || x == "--check-control") {
+                if self.mixer.is_some() {
+                    c.snapshot(if d.light {
+                        "mixer-light.ppm"
+                    } else {
+                        "mixer.ppm"
+                    });
+                } else {
+                    c.snapshot(if d.light {
+                        "panel-light.ppm"
+                    } else {
+                        "panel.ppm"
+                    });
+                }
                 return;
             }
         }
+        self.page = Some(c);
+        self.present();
+    }
+    unsafe fn present(&mut self) {
+        let Some(c) = &self.page else { return };
+        let (x, y) = (self.rect.left, self.rect.top);
+        self.finishing = false;
         if self.motion.fraction() < 1. {
-            motion::present(
-                &c,
+            self.finishing = true;
+            motion::present_scaled(
+                c,
                 self.hw,
-                self.rect.left,
-                self.rect.top,
-                self.motion.value(),
+                x,
+                y,
+                self.motion.panel_value(),
                 true,
-                a - v(44),
-                v(12),
+                c.width - 44,
+                18,
+                true,
             );
+        } else if let Some((old, start)) = &self.transition {
+            let t = start.elapsed().as_secs_f32() / 0.175;
+            if t < 1. && old.width == c.width {
+                motion::change_page(old, c, self.hw, x, self.rect.bottom, t);
+                self.finishing = true;
+            } else {
+                self.transition = None;
+                c.show(self.hw, x, y);
+            }
         } else {
-            c.show(self.hw, self.rect.left, self.rect.top);
+            c.show(self.hw, x, y);
         }
         ShowWindow(self.hw, SW_SHOWNOACTIVATE);
     }
+    fn switch_page(&mut self) {
+        self.hover = -1;
+        self.hover_mix.fill(0.);
+        self.pressed = -1;
+        if self.animate {
+            self.transition = self.page.take().map(|p| (p, Instant::now()));
+        }
+    }
     unsafe fn close(&mut self) {
+        if !self.open {
+            return;
+        }
         self.open = false;
         self.hover = -1;
         if GetCapture() == self.hw {
             ReleaseCapture();
         }
         self.pressed = -1;
-        self.motion.change(false);
+        self.transition = None;
+        self.motion.panel_change(false);
+        self.finishing = true;
         if self.motion.fraction() >= 1. {
+            self.finishing = false;
+            self.mixer = None;
+            self.page = None;
             ShowWindow(self.hw, SW_HIDE);
         }
     }
     unsafe fn show(&mut self, d: &Dock) {
+        self.mixer = None;
+        self.hover_mix.fill(0.);
+        self.hover_at = Instant::now();
         self.open = true;
-        self.motion.change(true);
+        self.animate = motion::enabled();
+        self.transition = None;
+        self.motion.panel_change(true);
         self.draw(d);
     }
     fn animating(&self) -> bool {
-        self.motion.fraction() < 1.
+        self.finishing
+            || self.transition.is_some()
+            || self.motion.fraction() < 1.
             || self
                 .hover_mix
                 .iter()
@@ -1401,7 +1284,12 @@ impl Panel {
     }
     unsafe fn frame(&mut self, d: &Dock) {
         let now = Instant::now();
-        let t = 1. - (-20. * (now - self.hover_at).as_secs_f32().min(0.05)).exp();
+        let t = if self.animate {
+            1. - (-23. * (now - self.hover_at).as_secs_f32().min(0.033)).exp()
+        } else {
+            1.
+        };
+        let mut changed = false;
         self.hover_at = now;
         for (i, v) in self.hover_mix.iter_mut().enumerate() {
             let target = if self.open && self.hover == i as i32 {
@@ -1409,14 +1297,22 @@ impl Panel {
             } else {
                 0.
             };
+            changed |= (*v - target).abs() > 0.001;
             *v += (target - *v) * t;
             if (*v - target).abs() < 0.01 {
                 *v = target;
             }
         }
         if self.open || self.motion.fraction() < 1. {
-            self.draw(d);
+            if (changed && self.open && self.mixer.is_none()) || self.page.is_none() {
+                self.draw(d)
+            } else if self.finishing || self.transition.is_some() {
+                self.present()
+            }
         } else {
+            self.finishing = false;
+            self.page = None;
+            self.mixer = None;
             ShowWindow(self.hw, SW_HIDE);
         }
     }
@@ -1487,6 +1383,12 @@ impl Panel {
     unsafe fn update(&mut self, d: &mut Dock, p: POINT) {
         if self.last.elapsed().as_millis() > 800 {
             self.last = Instant::now();
+            if self.open {
+                if let Some(m) = &mut self.mixer {
+                    m.refresh();
+                    self.draw(d);
+                }
+            }
             let q = status(self.clock.live.clone());
             if self.clock != q {
                 d.status = q.clone();
@@ -1507,10 +1409,15 @@ impl Panel {
         }
         if self.open {
             d.away = Instant::now();
-            let i = self.hit(p);
+            let i = if self.mixer.is_some() {
+                -1
+            } else {
+                self.hit(p)
+            };
             if (!d.visible)
                 || GetAsyncKeyState(VK_ESCAPE as i32) < 0
                 || ((GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0)
+                    && !self.mixer.as_ref().is_some_and(|m| m.dragging())
                     && self.pressed != 6
                     && PtInRect(&self.rect, p) == 0
                     && !d.status_hit(p))
@@ -1611,6 +1518,7 @@ struct Dock {
     origins: std::collections::HashMap<usize, (RECT, POINT)>,
     status: Status,
     part: u8,
+    status_hover: [f32; 6],
     native: bool,
     h: HWND,
     glass: HWND,
@@ -1773,6 +1681,9 @@ impl Dock {
         self.ready = true;
     }
     unsafe fn hide_preview(&mut self) {
+        if self.gallery.active() {
+            self.dirty = true;
+        }
         self.gallery.clear(self.preview);
     }
     unsafe fn peek(&mut self, i: usize) {
@@ -1787,6 +1698,15 @@ impl Dock {
         {
             return;
         }
+        self.choose(i, false);
+    }
+    unsafe fn choose(&mut self, i: usize, explicit: bool) {
+        if self.apps[i].wins.is_empty() {
+            return;
+        }
+        self.hot = Some(i);
+        self.away = Instant::now();
+        self.dirty = true;
         let anchor = self.left + self.center(i);
         self.gallery.begin(
             self.preview,
@@ -1794,10 +1714,11 @@ impl Dock {
             &self.apps[i].wins,
             self.area,
             anchor,
-            self.bottom - self.canvas.height - 3,
+            self.bottom - self.bar - (self.step() as f32 * 0.62).round() as i32 - 7,
             self.scale,
             self.light,
         );
+        self.gallery.explicit = explicit;
     }
     fn step(&self) -> i32 {
         (self.size as f32 * self.scale).round() as i32
@@ -1842,7 +1763,8 @@ impl Dock {
         GetDpiForMonitor(self.monitor, 0, &mut dx, &mut dy);
         self.scale = (dx as f32 / 96.).clamp(0.8, 3.).min(
             (a.right - a.left - 12) as f32
-                / ((self.apps.len() as f32 + 4.35) * self.size as f32
+                / ((self.apps.len() as f32 + 1.25) * self.size as f32
+                    + strip::WIDTH as f32
                     + self.pins.len() as f32 * 30.),
         );
         let s = self.step();
@@ -1867,20 +1789,15 @@ impl Dock {
         self.dirty = true;
     }
     fn tail(&self) -> i32 {
-        (154. * self.scale) as i32
+        (strip::WIDTH as f32 * self.scale).round() as i32
     }
     fn status_part(&self, p: POINT) -> u8 {
         let x =
             (p.x - self.left - self.canvas.width + self.step() / 3 + self.margin() + self.tail())
                 as f32
                 / self.scale;
-        let y = (p.y - self.bottom + self.bar / 2) as f32 / self.scale;
-        if !self.status_hit(p) || !(-23.0..3.0).contains(&y) {
-            0
-        } else if (54.0..79.0).contains(&x) {
-            2
-        } else if (29.0..54.0).contains(&x) {
-            1
+        if self.status_hit(p) {
+            strip::zone(x)
         } else {
             0
         }
@@ -1896,34 +1813,40 @@ impl Dock {
         let side = b.right - b.left;
         let x = b.left - self.left;
         let y = b.top - self.bottom + c.height;
-        c.fill(x - 1, y - 1, side + 2, side + 2, side / 2 + 1, 0xe0151821);
-        c.fill(
-            x,
-            y,
-            side,
-            side,
-            side / 2,
+        let p = control::Paint::new(c, 1., self.light);
+        let r = side as f32 * 0.5;
+        p.rect(
+            x as f32,
+            y as f32,
+            side as f32,
+            side as f32,
+            r,
             if self.close_hover {
-                0xffd63849
+                0xe3455c
             } else if self.light {
-                0xffedf3fc
+                0xf3f8ff
             } else {
-                0xff424958
+                0x344159
             },
+            1.,
+            0.,
         );
-        c.text(
-            x + 1,
-            y + 1,
-            side - 2,
-            side - 2,
-            side * 55 / 100,
-            "\u{e711}",
-            true,
-            if self.light && !self.close_hover {
-                0x00312820
-            } else {
-                0xffffff
-            },
+        p.rect(
+            x as f32,
+            y as f32,
+            side as f32,
+            side as f32,
+            r,
+            p.sub,
+            0.45,
+            1.,
+        );
+        p.symbol(
+            25,
+            x as f32 + r,
+            y as f32 + r,
+            side as f32 * 0.75,
+            if self.close_hover { 0xffffff } else { p.fg },
         );
     }
     fn close_bounds(&self, i: usize) -> RECT {
@@ -1984,42 +1907,20 @@ impl Dock {
         let pad = s / 3 + self.margin();
         let y = c.height - self.bar;
         let width = c.width - 2 * pad;
-        let rad = self.bar * 31 / 100;
-        for i in (1..=5).rev() {
-            c.fill(
-                pad - i,
-                y - i,
-                width + 2 * i,
-                self.bar + 2 * i,
-                rad + i,
-                ((6 - i as u32) * 5) << 24,
-            );
-        }
-        c.fill(
-            pad,
-            y,
-            width,
-            self.bar,
-            rad,
-            if self.light { 0xe0ffffff } else { 0xc47f889f },
-        );
-        c.fill(
-            pad + 1,
-            y + 1,
-            width - 2,
-            self.bar - 2,
-            rad - 1,
-            if self.light { 0xedeaf1fa } else { 0xe6191d2a },
-        );
-        c.fill(pad + rad, y + 1, width - 2 * rad, 1, 0, 0x62ffffff);
+        let ui = control::Paint::new(c, 1., self.light);
+        let k = self.scale;
+        let radius = (self.bar as f32 * 0.405).min(31. * k);
+        ui.glass(pad, y, width, self.bar, radius, true);
         let sep = self.center(self.apps.len() - 1) - s / 2 - s / 8;
-        c.fill(
-            sep,
-            y + self.bar / 4,
-            2,
-            self.bar / 2,
-            1,
-            if self.light { 0x70536171 } else { 0x66d6def2 },
+        ui.rect(
+            sep as f32,
+            y as f32 + self.bar as f32 * 0.24,
+            k.max(1.),
+            self.bar as f32 * 0.52,
+            k * 0.5,
+            ui.fg,
+            0.27,
+            0.,
         );
         for (i, a) in self.apps.iter().enumerate() {
             let offset = if self.zoom && self.hot.is_some() {
@@ -2049,31 +1950,47 @@ impl Dock {
                 - s / 7
                 - (z * s as f32 * 0.1) as i32
                 - ((lift + bounce) * s as f32).round() as i32;
-            if a.launching.as_ref().is_some_and(motion::Launch::pending) {
-                let width = (s as f32 * (0.10 + 0.22 * bounce)) as i32;
-                c.fill(x - width / 2, c.height - 9, width, 4, 2, 0xffffbc57);
+            let running = !a.wins.is_empty();
+            let active = running && a.wins.contains(&self.focus);
+            let launching = a.launching.as_ref().is_some_and(motion::Launch::pending);
+            let edge = s as f32 * 0.905;
+            if (active || z > 0.) && factor >= 0.95 {
+                ui.rect(
+                    x as f32 - edge * 0.5,
+                    y as f32 + (self.bar as f32 - edge) * 0.5 - 1.5 * k,
+                    edge,
+                    edge,
+                    edge * 0.32,
+                    if active { ui.accent } else { ui.fg },
+                    if active { 0.13 + 0.05 * z } else { 0.075 * z },
+                    0.,
+                );
             }
-            if !a.wins.is_empty() {
-                let active = a.wins.contains(&self.focus);
-                let len = if active { s / 4 } else { (s / 12).max(4) };
-                let h = (s / 15).max(3);
-                c.fill(
-                    x - len / 2,
-                    c.height - h - 5,
+            if running || launching {
+                let thick = (3.5 * k).max(2.);
+                let len = if launching {
+                    (5. + 9. * bounce) * k
+                } else if active {
+                    14. * k
+                } else {
+                    thick
+                };
+                let color = if launching {
+                    0xffb64c
+                } else if active {
+                    ui.accent
+                } else {
+                    ui.fg
+                };
+                ui.rect(
+                    x as f32 - len * 0.5,
+                    c.height as f32 - 5.6 * k - thick * 0.5,
                     len,
-                    h,
-                    h / 2,
-                    if active {
-                        if self.light {
-                            0xff136ed6
-                        } else {
-                            0xff65d6ff
-                        }
-                    } else if self.light {
-                        0xff334458
-                    } else {
-                        0xffe6eafa
-                    },
+                    thick,
+                    thick * 0.5,
+                    color,
+                    if active || launching { 1. } else { 0.76 },
+                    0.,
                 );
             }
             if self.drag && self.grab == Some(i) {
@@ -2103,6 +2020,9 @@ impl Dock {
             } else {
                 a.draw_icon(c, l, top, d, self.light);
             }
+            if factor > 0.8 && !a.leaving {
+                strip::count_badge(c, self.light, k, l + d, top, a.wins.len());
+            }
         }
         GdiFlush();
         if self.drag {
@@ -2116,9 +2036,15 @@ impl Dock {
                 );
             }
         } else if let Some(i) = self.hot {
-            if i < self.apps.len() && self.apps[i].launching.is_none() {
+            if !self.gallery.active() && i < self.apps.len() && self.apps[i].launching.is_none() {
                 if self.launch_notice.is_none() {
-                    c.label(self.center(i), 5, &self.apps[i].title, self.scale);
+                    let app = &self.apps[i];
+                    let label = if app.wins.len() > 1 {
+                        format!("{} · {} ventanas", app.title, app.wins.len())
+                    } else {
+                        app.title.clone()
+                    };
+                    c.label(self.center(i), 5, &label, self.scale, self.light);
                 }
                 if self.apps[i].wins.len() == 1 {
                     let b = self.close_bounds(i);
@@ -2128,93 +2054,18 @@ impl Dock {
         }
 
         if self.launch_notice.is_some() {
-            c.label(c.width / 2, 5, "No se pudo abrir el acceso", self.scale);
+            c.label(
+                c.width / 2,
+                5,
+                "No se pudo abrir el acceso",
+                self.scale,
+                self.light,
+            );
         }
         let u = c.width - pad - self.tail();
-        let v = |x: i32| (x as f32 * self.scale).round() as i32;
-        let fg = if self.light { 0x0035281c } else { 0x00fffaf6 };
-        let accent = if self.light { 0x00964c05 } else { 0x00ffe099 };
-        c.fill(u, y + self.bar / 4, 1, self.bar / 2, 0, 0x70969ca8);
         let mid = y + self.bar / 2;
         self.paint_pins(c, u, mid);
-        if self.part != 0 && self.hot.is_none() {
-            let label = if self.part == 2 {
-                self.status.live.volume()
-            } else {
-                self.status.live.network()
-            };
-            c.label(u + v(56), (y - v(35)).max(0), &label, self.scale);
-        }
-        c.text(
-            u + v(6),
-            mid - v(13),
-            v(25),
-            v(26),
-            v(13),
-            "\u{e70e}",
-            true,
-            fg,
-        );
-        c.text(
-            u + v(30),
-            mid - v(21),
-            v(24),
-            v(23),
-            v(15),
-            self.status.live.signal(),
-            true,
-            if self.status.live.online() {
-                fg
-            } else if self.light {
-                0x000055a0
-            } else {
-                0x0058bcff
-            },
-        );
-        c.text(
-            u + v(54),
-            mid - v(21),
-            v(24),
-            v(23),
-            v(15),
-            self.status.live.speaker(),
-            true,
-            fg,
-        );
-        c.text(
-            u + v(26),
-            mid + v(1),
-            v(54),
-            v(20),
-            v(13),
-            &format!(
-                "{}{}",
-                if self.status.ac { "⚡" } else { "" },
-                self.status.bat
-            ),
-            false,
-            accent,
-        );
-        c.text(
-            u + v(79),
-            mid - v(22),
-            v(64),
-            v(25),
-            v(17),
-            &self.status.time,
-            false,
-            fg,
-        );
-        c.text(
-            u + v(79),
-            mid + v(2),
-            v(64),
-            v(18),
-            v(11),
-            &self.status.date[..5],
-            false,
-            fg,
-        );
+        self.paint_status(c, u, mid);
         if self.motion.fraction() < 1. && !env::args().any(|x| x == "--check") {
             motion::present(
                 c,
@@ -2354,13 +2205,17 @@ impl Dock {
             && p.y <= self.area.bottom;
         let under = self.at(p);
         let bridge = p.y < self.bottom - self.bar && self.gallery.corridor(p);
-        let keep = self
-            .gallery
-            .keep(p, bridge || (under.is_some() && under == self.hot));
-        if self.gallery.active() && GetAsyncKeyState(VK_ESCAPE as i32) < 0 {
+        let outside_click = !self.gallery.inside(p)
+            && GetCapture() != self.preview
+            && (GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0);
+        if self.gallery.active() && (GetAsyncKeyState(VK_ESCAPE as i32) < 0 || outside_click) {
             self.hide_preview();
             self.over = Instant::now();
         }
+        let keep = self.gallery.explicit
+            || self
+                .gallery
+                .keep(p, bridge || (under.is_some() && under == self.hot));
         if keep || near || self.grab.is_some() || self.close_target(p).is_some() {
             self.away = Instant::now();
         }
@@ -2409,7 +2264,9 @@ impl Dock {
             self.quick = false;
             return;
         }
-        let hot = if keep
+        let hot = if self.gallery.explicit {
+            self.gallery.source
+        } else if keep
             && self.gallery.active()
             && (under.is_none() || bridge)
             && !self.status_hit(p)
@@ -2430,7 +2287,13 @@ impl Dock {
             self.dirty = true;
         }
         if let Some(i) = hot {
-            if self.over.elapsed().as_millis() > 425 {
+            if self.over.elapsed().as_millis()
+                > if self.apps[i].wins.len() > 1 {
+                    235
+                } else {
+                    425
+                }
+            {
                 self.peek(i);
             }
         }
@@ -2438,6 +2301,20 @@ impl Dock {
         let now = Instant::now();
         let factor = 1. - (-24. * (now - self.zoom_at).as_secs_f32().min(0.016)).exp();
         self.zoom_at = now;
+        for (i, amount) in self.status_hover.iter_mut().enumerate().skip(1) {
+            let goal = if self.part as usize == i && !self.drag {
+                1.
+            } else {
+                0.
+            };
+            if (*amount - goal).abs() > 0.007 && self.zoom {
+                *amount += factor * (goal - *amount);
+                moving = true;
+            } else if *amount != goal {
+                *amount = goal;
+                self.dirty = true;
+            }
+        }
         for i in 0..self.apps.len() {
             let d = (p.x - self.left - self.center(i)) as f32 / self.step() as f32;
             let t = if self.zoom && hot.is_some() && !self.drag {
@@ -2461,18 +2338,21 @@ impl Dock {
         self.quick = app_animation || anim || moving || self.drag;
     }
     unsafe fn activate(&mut self, i: usize) {
-        let a = &self.apps[i];
         let fg = GetForegroundWindow();
         let current = self.windows();
-        let mut wins = current
+        let wins = current
             .iter()
-            .filter(|(k, _, _)| *k == a.key)
-            .map(|(_, _, h)| *h);
-        if let Some(h) = wins.next() {
-            self.travel(h, i, should_minimize(h == fg, IsIconic(h) != 0), false);
-            return;
+            .filter(|(key, _, _)| *key == self.apps[i].key)
+            .map(|(_, _, h)| *h)
+            .collect::<Vec<_>>();
+        match wins.as_slice() {
+            [] => self.launch(i),
+            [h] => self.travel(*h, i, should_minimize(*h == fg, IsIconic(*h) != 0), false),
+            _ => {
+                self.apps[i].wins = wins;
+                self.choose(i, true);
+            }
         }
-        self.launch(i);
     }
     unsafe fn launch(&mut self, i: usize) {
         let path = self.apps[i].path.clone();
@@ -2540,7 +2420,7 @@ impl Dock {
         add(5, "Ampliar iconos", self.zoom);
         add(6, "Ocultar automáticamente", self.auto);
         add(7, "Seguir al puntero", self.follow);
-        add(8, "Vistas previas", self.previews);
+        add(8, "Vista previa al pasar el mouse", self.previews);
         add(9, "Otras aplicaciones abiertas", self.show);
         add(0, "", false);
         add(16, "Mini", self.size == 40);
@@ -2702,6 +2582,10 @@ fn close_only_the_intended_test_window() {
     }
 }
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--close-window") {
+        unsafe { tray::close_window() };
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--test-pin-window") {
         unsafe {
             let title = format!("RustDock test {}", GetCurrentProcessId());
@@ -2845,6 +2729,7 @@ fn main() {
             origins: Default::default(),
             status: panel.clock.clone(),
             part: 0,
+            status_hover: [0.; 6],
             native: panel.native,
             h,
             glass,
@@ -2910,6 +2795,26 @@ fn main() {
                 .collect::<Vec<_>>()
                 .join("\n");
             let _ = fs::write("icon-report.txt", report);
+            if env::args().any(|x| x == "--check-gallery") {
+                let mut results = String::new();
+                d.visible = true;
+                d.motion = motion::Motion::settled();
+                for i in 0..d.apps.len() {
+                    if d.apps[i].wins.len() < 2 {
+                        continue;
+                    }
+                    d.choose(i, true);
+                    assert!(d.gallery.explicit && d.gallery.matches(&d.apps));
+                    let (visible, registered) = d.gallery.verify(d.preview, d.light);
+                    results.push_str(&format!(
+                        "{}: {} targets, {} thumbnails\n",
+                        d.apps[i].key, visible, registered
+                    ));
+                    d.hide_preview();
+                }
+                fs::write("gallery-test.txt", results).unwrap();
+                return;
+            }
             if env::args().any(|x| x == "--tray-check") {
                 let mut tray = tray::Tray::new(h);
                 tray.check(&mut d);
@@ -2917,6 +2822,65 @@ fn main() {
             }
             d.status = status(live::Live::read());
             panel.clock = d.status.clone();
+            if env::args().any(|x| x == "--check-control") {
+                let mut report = String::new();
+                panel.show(&d);
+                let settle = |p: &mut Panel| {
+                    for _ in 0..180 {
+                        if !p.animating() {
+                            break;
+                        }
+                        p.frame(&d);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert!(!p.animating());
+                };
+                settle(&mut panel);
+                let mut mix = mixer::Mixer::default();
+                mix.refresh();
+                panel.switch_page();
+                panel.mixer = Some(mix);
+                panel.draw(&d);
+                settle(&mut panel);
+                let bottom = panel.rect.bottom;
+                let mut back: MSG = zeroed();
+                back.pt = POINT {
+                    x: panel.rect.left + (panel.rect.right - panel.rect.left) * 31 / 336,
+                    y: panel.rect.top + (panel.rect.right - panel.rect.left) * 31 / 336,
+                };
+                for click in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                    back.message = click;
+                    panel.mixer_input(&d, &back);
+                }
+                settle(&mut panel);
+                assert!(panel.mixer.is_none() && panel.rect.bottom == bottom);
+                for (x, y, id) in [
+                    (38, 93, 2),
+                    (38, 168, 3),
+                    (38, 230, 9),
+                    (320, 103, 4),
+                    (48, 335, 5),
+                    (195, 335, 6),
+                    (125, 400, 7),
+                    (275, 397, 10),
+                    (222, 214, 11),
+                    (325, 209, 12),
+                    (280, 42, 0),
+                    (330, 40, 1),
+                ] {
+                    let hit = panel.hit(POINT {
+                        x: panel.rect.left + x * (panel.rect.right - panel.rect.left) / control::W,
+                        y: panel.rect.top + y * (panel.rect.bottom - panel.rect.top) / control::H,
+                    });
+                    assert_eq!(id, hit);
+                    report.push_str(&format!("control {id} OK\n"));
+                }
+                panel.close();
+                settle(&mut panel);
+                assert!(IsWindowVisible(panel.hw) == 0);
+                fs::write("controls.txt", report).unwrap();
+                return;
+            }
             if env::args().any(|x| x == "--check-position") {
                 unsafe extern "system" fn each(
                     m: HMONITOR,
@@ -2935,6 +2899,20 @@ fn main() {
                 for monitor in monitors {
                     d.monitor = monitor;
                     d.layout();
+                    let origin = d.left + d.canvas.width - d.step() / 3 - d.margin() - d.tail();
+                    for (offset, part) in [(18, strip::TRAY), (53, 1), (87, 2), (131, 4), (188, 5)]
+                    {
+                        let pt = POINT {
+                            x: origin + (offset as f32 * d.scale).round() as i32,
+                            y: d.bottom - d.bar / 2,
+                        };
+                        assert_eq!(d.status_part(pt), part);
+                        assert!(d.at(pt).is_none() && d.pin_at(pt).is_none());
+                    }
+                    results.push_str(&format!(
+                        "scale {} tray network audio battery clock OK\n",
+                        d.scale
+                    ));
                     for percent in [0, 50, 100] {
                         panel.clock.live.sound = Some((percent, false));
                         panel.draw(&d);
@@ -2943,7 +2921,7 @@ fn main() {
                         let expected = panel.rect;
                         let click = POINT {
                             x: (actual.left + actual.right) / 2,
-                            y: actual.top + (actual.bottom - actual.top) * 200 / 354,
+                            y: actual.top + (actual.bottom - actual.top) * 335 / control::H,
                         };
                         let ok = actual.left == expected.left
                             && actual.top == expected.top
@@ -2980,8 +2958,44 @@ fn main() {
             d.light = !d.light;
             d.paint(p);
             d.canvas.snapshot("alternate.ppm");
+            d.hot = None;
+            d.z.fill(0.);
+            d.paint(POINT {
+                x: -10000,
+                y: -10000,
+            });
+            d.canvas.strip_snapshot(
+                if d.light {
+                    "bar-light.pam"
+                } else {
+                    "bar-dark.pam"
+                },
+                d.bar,
+            );
+            d.light = !d.light;
+            d.paint(POINT {
+                x: -10000,
+                y: -10000,
+            });
+            d.canvas.strip_snapshot(
+                if d.light {
+                    "bar-light.pam"
+                } else {
+                    "bar-dark.pam"
+                },
+                d.bar,
+            );
+            panel.draw(&d);
             d.light = !d.light;
             panel.draw(&d);
+            d.light = !d.light;
+            let mut mix = mixer::Mixer::default();
+            mix.refresh();
+            panel.mixer = Some(mix);
+            panel.draw(&d);
+            d.light = !d.light;
+            panel.draw(&d);
+            d.light = !d.light;
             p.x = d.left + d.canvas.width - d.step();
             p.y = d.bottom - d.bar / 2;
             d.menu(p);
@@ -3029,7 +3043,12 @@ fn main() {
         let mut closing: Option<(HWND, u32)> = None;
         let mut msg: MSG = zeroed();
         loop {
-            if d.quick || d.flight.is_some() || panel.animating() || tray.tracking() {
+            if d.quick
+                || d.flight.is_some()
+                || panel.animating()
+                || tray.animating()
+                || tray.tracking()
+            {
                 clock.request();
             }
             if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
@@ -3084,10 +3103,18 @@ fn main() {
             }
             if msg.message == clock::FRAME && msg.hwnd == h {
                 clock.received();
+                if tray.animating() {
+                    tray.frame(&d);
+                }
                 if tray.tracking() {
                     tray.tick(&mut d, p);
                 }
-                if d.quick || d.flight.is_some() || panel.animating() || tray.tracking() {
+                if d.quick
+                    || d.flight.is_some()
+                    || panel.animating()
+                    || tray.animating()
+                    || tray.tracking()
+                {
                     clock.request();
                 }
                 if panel.animating() || (!panel.open && IsWindowVisible(panel.hw) != 0) {
@@ -3167,7 +3194,7 @@ fn main() {
                     GetWindowThreadProcessId(t.hwnd, &mut pid);
                     if pid != 0 && pid == t.pid {
                         if t.close {
-                            request_close(t.hwnd, t.pid);
+                            tray::close_app(t.hwnd, t.pid);
                         } else {
                             if let Some(i) = d.apps.iter().position(|a| a.wins.contains(&t.hwnd)) {
                                 d.travel(t.hwnd, i, false, false);
@@ -3177,6 +3204,28 @@ fn main() {
                         SetTimer(h, 9, 20, None);
                     }
                 }
+                continue;
+            }
+            if msg.hwnd == panel.hw
+                && panel.open
+                && panel.mixer.is_some()
+                && matches!(
+                    msg.message,
+                    WM_MOUSEMOVE
+                        | WM_MOUSEWHEEL
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_RBUTTONUP
+                        | WM_CAPTURECHANGED
+                )
+            {
+                if panel.transition.is_some() && msg.message == WM_MOUSEMOVE {
+                    continue;
+                }
+                if msg.message == WM_LBUTTONDOWN {
+                    panel.transition = None;
+                }
+                panel.mixer_input(&d, &msg);
                 continue;
             }
             if msg.message == WM_MOUSEWHEEL || msg.message == WM_APP + 2 {
@@ -3214,8 +3263,12 @@ fn main() {
                         continue;
                     }
                     WM_LBUTTONDOWN => {
+                        panel.transition = None;
                         panel.pressed = panel.hit(msg.pt);
                         SetCapture(panel.hw);
+                        if panel.pressed != 6 {
+                            panel.draw(&d);
+                        }
                         panel.slide(&mut d, msg.pt);
                         continue;
                     }
@@ -3230,7 +3283,13 @@ fn main() {
                         }
                         let hit = panel.hit(p);
                         if hit >= 0 && hit == panel.pressed {
-                            if hit == 10 {
+                            if hit == 7 {
+                                let mut m = mixer::Mixer::default();
+                                m.refresh();
+                                panel.switch_page();
+                                panel.mixer = Some(m);
+                                panel.draw(&d);
+                            } else if hit == 10 {
                                 panel.close();
                                 tray.toggle(&mut d);
                             } else {
@@ -3238,6 +3297,9 @@ fn main() {
                             }
                         }
                         panel.pressed = -1;
+                        if panel.open && panel.mixer.is_none() {
+                            panel.draw(&d);
+                        }
                         panel.last = Instant::now() - std::time::Duration::from_secs(1);
                         continue;
                     }
@@ -3320,9 +3382,7 @@ fn main() {
                         }
                         if d.status_hit(p) {
                             d.hide_preview();
-                            let right = d.left + d.canvas.width - d.step() / 3 - d.margin();
-                            let sx = (p.x - (right - d.tail())) as f32 / d.scale;
-                            if (0.0..29.0).contains(&sx) {
+                            if d.status_part(p) == strip::TRAY {
                                 panel.close();
                                 tray.toggle(&mut d);
                             } else if panel.open {
@@ -3345,7 +3405,7 @@ fn main() {
                             ReleaseCapture();
                             if confirmed {
                                 d.hide_preview();
-                                request_close(target, pid);
+                                tray::close_app(target, pid);
                                 d.hot = None;
                                 d.dirty = true;
                                 d.pending = true;
