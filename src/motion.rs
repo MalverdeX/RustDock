@@ -105,6 +105,12 @@ impl Motion {
         };
         self.from + (self.goal - self.from) * t
     }
+    pub fn dock_change(&mut self, show: bool) {
+        self.change(show);
+        if !show {
+            self.span *= 0.60;
+        }
+    }
     pub fn panel_change(&mut self, show: bool) {
         self.change(show);
         self.span *= if show { 0.78 } else { 0.76 };

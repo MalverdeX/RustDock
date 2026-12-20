@@ -1,19 +1,6 @@
-//! DWM keeps the window contents in the compositor. Each band samples a
-//! different source rectangle, so the lower edge can lead the upper edge.
+//! Keep a single live DWM surface throughout the flight. Move the window
+//! along a shallow arc without seams or switching textures mid-animation.
 use super::*;
-// Explicit thumbnail source rectangles include invisible resize borders.
-unsafe fn inset(h: HWND, r: RECT) -> POINT {
-    let mut raw = zeroed();
-    if IsIconic(h) == 0 && GetWindowRect(h, &mut raw) != 0 {
-        return POINT {
-            x: r.left - raw.left,
-            y: r.top - raw.top,
-        };
-    }
-    POINT { x: 0, y: 0 }
-}
-const FLAT: f32 = 0.085;
-const BANDS: usize = 48;
 fn ease(t: f32) -> f32 {
     let k = t.clamp(0., 1.);
     k * k * (3. - 2. * k)
@@ -21,18 +8,15 @@ fn ease(t: f32) -> f32 {
 fn lerp(a: i32, b: i32, t: f32) -> i32 {
     a + ((b - a) as f32 * t).round() as i32
 }
-fn band(src: RECT, dst: RECT, i: usize, n: usize, t: f32) -> RECT {
-    let u = (i as f32 + 0.5) / n as f32;
-    let x = ease((t - 0.24 * (1. - u)) / 0.76) * ease((t - FLAT) / 0.16);
-    let top = lerp(src.top, dst.top, ease((t - 0.11) / 0.89));
-    let bottom = lerp(src.bottom, dst.bottom, ease(t / 0.89));
-    let h = (bottom - top).max(1);
-    let y = |j: usize| top + h * j as i32 / n as i32;
+fn trajectory(src: RECT, dst: RECT, t: f32) -> RECT {
+    let y = ease(t);
+    // Width contracts slightly earlier than height. Both arrive at rest.
+    let x = y + 0.36 * y * (1. - y);
     RECT {
         left: lerp(src.left, dst.left, x),
         right: lerp(src.right, dst.right, x),
-        top: y(i),
-        bottom: y(i + 1),
+        top: lerp(src.top, dst.top, y),
+        bottom: lerp(src.bottom, dst.bottom, y),
     }
 }
 unsafe fn geometry(h: HWND) -> Option<RECT> {
@@ -262,9 +246,9 @@ pub struct Flight {
     pub target: HWND,
     pid: u32,
     overlay: HWND,
-    thumbs: Vec<isize>,
+
     whole: isize,
-    offset: POINT,
+
     source: RECT,
     destination: RECT,
     size: SIZE,
@@ -282,21 +266,12 @@ impl Drop for Flight {
             if self.whole != 0 {
                 DwmUnregisterThumbnail(self.whole);
             }
-            for h in self.thumbs.drain(..) {
-                DwmUnregisterThumbnail(h);
-            }
             DestroyWindow(self.overlay);
         }
     }
 }
 impl Flight {
-    unsafe fn new(
-        h: HWND,
-        rect: RECT,
-        anchor: RECT,
-        restoring: bool,
-        offset: POINT,
-    ) -> Option<Self> {
+    unsafe fn new(h: HWND, rect: RECT, anchor: RECT, restoring: bool) -> Option<Self> {
         if !motion::enabled() || IsHungAppWindow(h) != 0 {
             return None;
         }
@@ -329,9 +304,9 @@ impl Flight {
             target: h,
             pid,
             overlay,
-            thumbs: vec![],
+
             whole: 0,
-            offset,
+
             source: local(rect),
             destination: local(anchor),
             size: zeroed(),
@@ -349,28 +324,13 @@ impl Flight {
             4,
         );
         SetWindowPos(overlay, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
-        for j in 0..BANDS {
-            let mut thumb = 0;
-            if DwmRegisterThumbnail(overlay, h, &mut thumb) != 0 {
-                if j == 0 {
-                    return None;
-                }
-                break;
-            }
-            f.thumbs.push(thumb);
-            if j == 0 {
-                if DwmQueryThumbnailSourceSize(thumb, &mut f.size) != 0
-                    || f.size.cx <= 0
-                    || f.size.cy <= 0
-                {
-                    return None;
-                }
-            }
-            if f.thumbs.len() >= f.size.cy as usize {
-                break;
-            }
+        if DwmRegisterThumbnail(overlay, h, &mut f.whole) != 0
+            || DwmQueryThumbnailSourceSize(f.whole, &mut f.size) != 0
+            || f.size.cx <= 0
+            || f.size.cy <= 0
+        {
+            return None;
         }
-        DwmRegisterThumbnail(overlay, h, &mut f.whole);
         if !f.draw(if restoring { 1. } else { 0. }) {
             return None;
         }
@@ -379,84 +339,17 @@ impl Flight {
         Some(f)
     }
     unsafe fn draw(&self, t: f32) -> bool {
-        let n = self.thumbs.len();
-        // In the nearly rectangular part of the curve use one uncut surface.
-        // This avoids band filtering changes when the minimized texture goes live.
-        if self.whole != 0 {
-            let full = t <= FLAT;
-            let mut rect = self.source;
-            rect.bottom = band(self.source, self.destination, n - 1, n, t).bottom;
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION,
-                fVisible: full as i32,
-                rcDestination: rect,
-                ..zeroed()
-            };
-            if DwmUpdateThumbnailProperties(self.whole, &props) != 0 {
-                return false;
-            }
-            if full {
-                let off = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_VISIBLE,
-                    fVisible: 0,
-                    ..zeroed()
-                };
-                for &thumb in &self.thumbs {
-                    DwmUpdateThumbnailProperties(thumb, &off);
-                }
-                let mask = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
-                if mask.is_null() {
-                    return false;
-                }
-                if SetWindowRgn(self.overlay, mask, 0) == 0 {
-                    DeleteObject(mask);
-                    return false;
-                }
-                return true;
-            }
+        let rect = trajectory(self.source, self.destination, t);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION,
+            fVisible: 1,
+            rcDestination: rect,
+            ..zeroed()
+        };
+        if DwmUpdateThumbnailProperties(self.whole, &props) != 0 {
+            return false;
         }
-        let mut points = [POINT { x: 0, y: 0 }; BANDS * 4];
-        let mut used = 0;
-        let counts = [4i32; BANDS];
-        for (i, &thumb) in self.thumbs.iter().enumerate() {
-            let r = band(self.source, self.destination, i, n, t);
-            if r.bottom <= r.top {
-                let a = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_VISIBLE,
-                    fVisible: 0,
-                    ..zeroed()
-                };
-                DwmUpdateThumbnailProperties(thumb, &a);
-                continue;
-            }
-            let src = RECT {
-                left: self.offset.x,
-                right: self.size.cx + self.offset.x,
-                top: self.offset.y + i as i32 * self.size.cy / n as i32,
-                bottom: self.offset.y + (i + 1) as i32 * self.size.cy / n as i32,
-            };
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION,
-                fVisible: 1,
-                rcSource: src,
-                rcDestination: r,
-                ..zeroed()
-            };
-            if DwmUpdateThumbnailProperties(thumb, &props) != 0 {
-                return false;
-            }
-            for (x, y) in [
-                (r.left, r.top),
-                (r.right, r.top),
-                (r.right, r.bottom),
-                (r.left, r.bottom),
-            ] {
-                points[used] = POINT { x, y };
-                used += 1;
-            }
-        }
-        let mask =
-            CreatePolyPolygonRgn(points.as_ptr(), counts.as_ptr(), (used / 4) as i32, WINDING);
+        let mask = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
         if mask.is_null() {
             return false;
         }
@@ -557,12 +450,11 @@ impl Dock {
             bottom: cy + r,
         };
         if let Some(rect) = start {
-            let measured = (rect, inset(h, rect));
-            let (rect, offset) = if minimize {
-                self.origins.insert(h as usize, measured);
-                measured
+            let rect = if minimize {
+                self.origins.insert(h as usize, rect);
+                rect
             } else {
-                self.origins.remove(&(h as usize)).unwrap_or(measured)
+                self.origins.remove(&(h as usize)).unwrap_or(rect)
             };
             let pause = if external {
                 None
@@ -571,7 +463,7 @@ impl Dock {
             };
             // If the target refuses the override, let Windows animate it alone.
             if external || pause.is_some() {
-                self.flight = Flight::new(h, rect, anchor, !minimize, offset);
+                self.flight = Flight::new(h, rect, anchor, !minimize);
                 if let Some(f) = self.flight.as_mut() {
                     f.pause = pause;
                 }
@@ -645,25 +537,24 @@ fn trajectory_is_seamless_and_reversible() {
         right: 850,
         bottom: 900,
     };
-    for k in 0..=100 {
-        let t = k as f32 / 100.;
-        let mut last = None;
-        for i in 0..BANDS {
-            let r = band(a, b, i, BANDS, t);
-            assert!(r.right > r.left && r.bottom >= r.top);
-            if let Some(y) = last {
-                assert_eq!(r.top, y);
-            }
-            last = Some(r.bottom);
-            if t <= FLAT {
-                assert_eq!(r.left, a.left);
-                assert_eq!(r.right, a.right);
-            }
-            if k == 100 {
-                assert_eq!(r.left, b.left);
-                assert_eq!(r.right, b.right);
-            }
+    let mut prev = a;
+    for k in 0..=1000 {
+        let r = trajectory(a, b, k as f32 / 1000.);
+        assert!(r.right > r.left && r.bottom > r.top);
+        assert!(
+            r.left >= prev.left
+                && r.right <= prev.right
+                && r.top >= prev.top
+                && r.bottom <= prev.bottom
+        );
+        if k == 0 || k == 1000 {
+            let expected = if k == 0 { a } else { b };
+            assert_eq!(
+                (r.left, r.top, r.right, r.bottom),
+                (expected.left, expected.top, expected.right, expected.bottom)
+            );
         }
+        prev = r;
     }
 }
 #[cfg(test)]
@@ -713,16 +604,9 @@ fn compositor_can_animate_a_minimized_window() {
             motion::enabled()
         );
         if motion::enabled() {
-            let f =
-                Flight::new(window, src, dst, false, inset(window, src)).expect("register source");
+            let f = Flight::new(window, src, dst, false).expect("register source");
             let overlay = f.overlay;
-            eprintln!(
-                "Bands: {} source size: {}x{}",
-                f.thumbs.len(),
-                f.size.cx,
-                f.size.cy
-            );
-            assert_eq!(f.thumbs.len(), BANDS);
+            assert_ne!(f.whole, 0);
             let pause = NativePause::acquire(window).expect("per-window suppression");
             switch(window, true);
             drop(pause);
@@ -764,7 +648,7 @@ fn compositor_can_animate_a_minimized_window() {
             measure(&f);
             drop(f);
             assert_eq!(IsWindow(overlay), 0);
-            let mut f = Flight::new(window, src, dst, true, zeroed()).expect("minimized thumbnail");
+            let mut f = Flight::new(window, src, dst, true).expect("minimized thumbnail");
             f.pause = Some(NativePause::acquire(window).expect("restore suppression"));
             eprintln!("Minimized source size: {}x{}", f.size.cx, f.size.cy);
             measure(&f);
@@ -921,7 +805,6 @@ fn screen_swap() {
                 b[127999]
             );
         };
-        let offset = inset(h, r);
         check("base");
         switch(h, true);
         let mut f = Flight::new(
@@ -934,7 +817,6 @@ fn screen_swap() {
                 bottom: 900,
             },
             true,
-            offset,
         )
         .unwrap();
         eprintln!(

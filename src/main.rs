@@ -4,10 +4,12 @@ mod control;
 mod events;
 mod flight;
 mod gallery;
+mod island;
 mod live;
 mod menu;
 mod mixer;
 mod motion;
+mod quota;
 mod session;
 mod strip;
 mod tray;
@@ -866,7 +868,41 @@ use windows_sys::Win32::{
     Globalization::*,
     System::{Power::*, SystemInformation::*},
 };
+// Explorer owns each monitor's reserved area. Ask it to release that space
+// before hiding the native windows. The guard can restore after a crash.
+unsafe fn shell_reservation(hidden: bool) {
+    let marker = root().join("restore-taskbar-reservation");
+    if !hidden && !marker.exists() {
+        return;
+    }
+    let mut data: APPBARDATA = zeroed();
+    data.cbSize = size_of::<APPBARDATA>() as u32;
+    data.hWnd = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
+    if data.hWnd.is_null() {
+        return;
+    }
+    let state = SHAppBarMessage(ABM_GETSTATE, &mut data) as u32;
+    if hidden {
+        if state & ABS_AUTOHIDE != 0 {
+            return;
+        }
+        if fs::write(&marker, b"1").is_err() {
+            return;
+        }
+        data.lParam = (state | ABS_AUTOHIDE) as isize;
+        SHAppBarMessage(ABM_SETSTATE, &mut data);
+    } else {
+        if state & ABS_AUTOHIDE != 0 {
+            data.lParam = (state & !ABS_AUTOHIDE) as isize;
+            SHAppBarMessage(ABM_SETSTATE, &mut data);
+        }
+        if SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE == 0 {
+            let _ = fs::remove_file(marker);
+        }
+    }
+}
 unsafe fn taskbars(hidden: bool) {
+    shell_reservation(hidden);
     for name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
         let mut h = null_mut();
         loop {
@@ -879,6 +915,7 @@ unsafe fn taskbars(hidden: bool) {
             if pid == GetCurrentProcessId() {
                 continue;
             }
+
             if (IsWindowVisible(h) != 0) == hidden {
                 ShowWindowAsync(h, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
@@ -1511,11 +1548,68 @@ fn toggle_start() {
     }
 }
 
+// A short dwell in the middle, a more deliberate one under the outer icons.
+// Use the existing idle tick. Sliding along the edge must not count as resting.
+#[derive(Default)]
+struct EdgeReveal {
+    anchor: Option<(i32, Instant)>,
+}
+impl EdgeReveal {
+    fn ready(
+        &mut self,
+        now: Instant,
+        dx: i32,
+        bottom_gap: i32,
+        half_width: i32,
+        blocked: bool,
+    ) -> bool {
+        if blocked || !(0..2).contains(&bottom_gap) || dx.abs() > half_width {
+            self.anchor = None;
+            return false;
+        }
+        let (start_x, start) = *self.anchor.get_or_insert((dx, now));
+        if (dx - start_x).abs() > 12 {
+            self.anchor = Some((dx, now));
+            return false;
+        }
+        let delay = if start_x.abs() <= 120 { 180 } else { 380 };
+        now.duration_since(start).as_millis() >= delay
+    }
+}
+#[test]
+fn bottom_edge_requires_intent() {
+    let mut edge = EdgeReveal::default();
+    let start = Instant::now();
+    let mut sample = |ms, x, gap, blocked| {
+        edge.ready(
+            start + std::time::Duration::from_millis(ms),
+            x,
+            gap,
+            350,
+            blocked,
+        )
+    };
+    assert!(!sample(0, 0, 28, false));
+    assert!(!sample(800, 0, 28, false));
+    assert!(!sample(900, 0, 0, false));
+    assert!(!sample(1000, 0, 0, false));
+    assert!(!sample(1100, 40, 0, false));
+    assert!(sample(1300, 45, 1, false));
+    assert!(!sample(1400, 45, 0, true));
+    assert!(!sample(1500, 45, 0, false));
+    assert!(!sample(1700, 45, 2, false));
+    assert!(!sample(1800, 270, 0, false));
+    assert!(!sample(2000, 270, 0, false));
+    assert!(sample(2200, 270, 0, false));
+    assert!(!sample(2700, 380, 0, false));
+}
 struct Dock {
+    edge: EdgeReveal,
+    fullscreen: bool,
     pins: Vec<rf_tray::trayhost::TrayIcon>,
     pin_hot: Option<usize>,
     flight: Option<flight::Flight>,
-    origins: std::collections::HashMap<usize, (RECT, POINT)>,
+    origins: std::collections::HashMap<usize, RECT>,
     status: Status,
     part: u8,
     status_hover: [f32; 6],
@@ -2082,7 +2176,7 @@ impl Dock {
         }
     }
     unsafe fn toggle(&mut self, show: bool) {
-        self.motion.change(show);
+        self.motion.dock_change(show);
         self.visible = show;
         self.dirty = true;
         if show {
@@ -2161,11 +2255,13 @@ impl Dock {
         let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
         if self.follow && m != self.monitor && self.grab.is_none() {
             self.monitor = m;
+            self.edge.anchor = None;
             self.hide_preview();
             self.layout();
         }
-        if (self.pending
-            || self.checking.elapsed().as_millis() > (if self.watching { 5000 } else { 250 }))
+        if self.flight.is_none()
+            && (self.pending
+                || self.checking.elapsed().as_millis() > (if self.watching { 5000 } else { 250 }))
             && self.grab.is_none()
         {
             self.refresh();
@@ -2216,7 +2312,7 @@ impl Dock {
             || self
                 .gallery
                 .keep(p, bridge || (under.is_some() && under == self.hot));
-        if keep || near || self.grab.is_some() || self.close_target(p).is_some() {
+        if self.visible && (keep || near || self.grab.is_some() || self.close_target(p).is_some()) {
             self.away = Instant::now();
         }
         let mut full = false;
@@ -2243,10 +2339,28 @@ impl Dock {
                     );
             }
         }
+        self.fullscreen = full;
+        let now = Instant::now();
+        let reveal = self.edge.ready(
+            now,
+            p.x - (self.area.left + self.area.right) / 2,
+            self.area.bottom - 1 - p.y,
+            self.canvas.width / 2,
+            full || self.visible
+                || !self.auto
+                || self.grab.is_some()
+                || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+                || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+                || GetAsyncKeyState(VK_MBUTTON as i32) < 0,
+        );
+        if reveal {
+            self.away = now;
+        }
         let want = !full
             && (!self.auto
                 || Instant::now() < self.reveal_until
-                || self.away.elapsed().as_millis() < 950);
+                || reveal
+                || (self.visible && self.away.elapsed().as_millis() < 260));
         if want != self.visible {
             self.toggle(want);
         }
@@ -2723,6 +2837,8 @@ fn main() {
         let mut p: POINT = zeroed();
         GetCursorPos(&mut p);
         let mut d = Dock {
+            edge: EdgeReveal::default(),
+            fullscreen: false,
             pins: vec![],
             pin_hot: None,
             flight: None,
@@ -3029,6 +3145,7 @@ fn main() {
         d.refresh();
         d.tick(p);
         let mut next_update = Instant::now() + std::time::Duration::from_secs(30);
+        let mut island = island::Island::new(&class, h);
         let mut clock = clock::Clock::new(h);
         let mut tray = tray::Tray::new(h);
         let watch = events::Watch::start(h);
@@ -3043,7 +3160,8 @@ fn main() {
         let mut closing: Option<(HWND, u32)> = None;
         let mut msg: MSG = zeroed();
         loop {
-            if d.quick
+            if island.animating()
+                || d.quick
                 || d.flight.is_some()
                 || panel.animating()
                 || tray.animating()
@@ -3055,6 +3173,14 @@ fn main() {
                 break;
             }
             GetCursorPos(&mut p);
+            if msg.hwnd == island.hwnd && msg.message == WM_LBUTTONUP {
+                island.click(&d, msg.pt);
+                continue;
+            }
+            if msg.hwnd == island.hwnd && msg.message == WM_APP + 35 {
+                PostMessageW(h, WM_APP + 35, 0, 0);
+                continue;
+            }
             if msg.hwnd == h {
                 if msg.message == WM_LBUTTONDOWN && !tray.tracking() {
                     if let Some(i) = d.pin_cross(msg.pt) {
@@ -3103,13 +3229,21 @@ fn main() {
             }
             if msg.message == clock::FRAME && msg.hwnd == h {
                 clock.received();
+                if d.flight.is_some() {
+                    clock.request();
+                    d.advance_flight();
+                }
+                if island.animating() {
+                    island.frame(&d);
+                }
                 if tray.animating() {
                     tray.frame(&d);
                 }
                 if tray.tracking() {
                     tray.tick(&mut d, p);
                 }
-                if d.quick
+                if island.animating()
+                    || d.quick
                     || d.flight.is_some()
                     || panel.animating()
                     || tray.animating()
@@ -3120,10 +3254,7 @@ fn main() {
                 if panel.animating() || (!panel.open && IsWindowVisible(panel.hw) != 0) {
                     panel.frame(&d);
                 }
-                if d.flight.is_some() {
-                    d.advance_flight();
-                }
-                if d.quick || d.pending {
+                if d.quick || (d.pending && d.flight.is_none()) {
                     d.tick(p);
                 }
                 continue;
@@ -3320,6 +3451,9 @@ fn main() {
             if msg.hwnd == h {
                 match msg.message {
                     WM_TIMER => {
+                        if msg.wParam == 1 {
+                            island.tick(&d, p, d.fullscreen);
+                        }
                         updates::poll(&mut next_update);
                         tray.tick(&mut d, p);
                         if waiting_for_shell && !FindWindowW(tray_class.as_ptr(), null()).is_null()

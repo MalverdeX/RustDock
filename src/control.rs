@@ -63,17 +63,17 @@ fn controls_follow_geometry() {
         assert_eq!(hit(x, y), id)
     }
 }
-fn blend(a: u32, b: u32, t: f32) -> u32 {
+pub(super) fn blend(a: u32, b: u32, t: f32) -> u32 {
     let n = (256. * t.clamp(0., 1.)) as u32;
     let f = |a: u32, b: u32| (((a & 0xff00ff) * (256 - n) + (b & 0xff00ff) * n) >> 8) & 0xff00ff;
     f(a, b) | (f(a >> 8, b >> 8) << 8)
 }
-fn alpha(rgb: u32, a: f32) -> u32 {
+pub(super) fn alpha(rgb: u32, a: f32) -> u32 {
     blend(0, rgb | 0xff000000, a)
 }
 // Composite an antialiased foreground over premultiplied BGRA.
 #[inline]
-unsafe fn ink(dst: *mut u32, color: u32, a: f32) {
+pub(super) unsafe fn ink(dst: *mut u32, color: u32, a: f32) {
     *dst = blend(*dst, color | 0xff000000, a)
 }
 type Mask = Rc<Vec<u8>>;

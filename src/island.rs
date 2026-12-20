@@ -1,0 +1,1009 @@
+use super::*;
+use std::{sync::mpsc, time::Duration};
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
+};
+use windows_sys::Win32::System::Performance::*;
+
+#[derive(Default, PartialEq)]
+struct Data {
+    quota: Option<quota::Quota>,
+    cover: Arc<[u8]>,
+    position: i64,
+    duration: i64,
+    shuffle: bool,
+    repeat: bool,
+    title: String,
+    artist: String,
+    playing: bool,
+    cpu: Option<u8>,
+    gpu: Option<u8>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Action {
+    Shuffle,
+    Repeat,
+    Previous,
+    Toggle,
+    Next,
+    Focus,
+    Reset,
+}
+enum Request {
+    Refresh(bool),
+    Media(Action),
+}
+
+#[derive(Default)]
+struct Counters {
+    query: isize,
+    cpu: isize,
+    gpu: isize,
+}
+impl Drop for Counters {
+    fn drop(&mut self) {
+        unsafe {
+            if self.query != 0 {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+impl Counters {
+    unsafe fn sample(&mut self, out: &mut Data) {
+        if self.query == 0 {
+            if PdhOpenQueryW(null(), 0, &mut self.query) != 0 {
+                return;
+            }
+            PdhAddEnglishCounterW(
+                self.query,
+                w(r"\Processor(_Total)\% Processor Time").as_ptr(),
+                0,
+                &mut self.cpu,
+            );
+            PdhAddEnglishCounterW(
+                self.query,
+                w(r"\GPU Engine(*)\Utilization Percentage").as_ptr(),
+                0,
+                &mut self.gpu,
+            );
+            PdhCollectQueryData(self.query);
+            return;
+        }
+        if PdhCollectQueryData(self.query) != 0 {
+            return;
+        }
+        let mut val = zeroed::<PDH_FMT_COUNTERVALUE>();
+        if self.cpu != 0
+            && PdhGetFormattedCounterValue(self.cpu, PDH_FMT_DOUBLE, null_mut(), &mut val) == 0
+            && val.CStatus <= 1
+        {
+            out.cpu = Some(val.Anonymous.doubleValue.round().clamp(0., 100.) as u8)
+        }
+        if self.gpu == 0 {
+            return;
+        }
+        let (mut bytes, mut n) = (0, 0);
+        PdhGetFormattedCounterArrayW(self.gpu, PDH_FMT_DOUBLE, &mut bytes, &mut n, null_mut());
+        if bytes == 0 || bytes > 16_777_216 {
+            return;
+        }
+        let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+        let ptr = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        if PdhGetFormattedCounterArrayW(self.gpu, PDH_FMT_DOUBLE, &mut bytes, &mut n, ptr) != 0 {
+            return;
+        }
+        // Sum per-process loads on each physical engine, report busiest engine.
+        let mut loads = std::collections::HashMap::<String, f64>::new();
+        for item in std::slice::from_raw_parts(ptr, n as usize) {
+            if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                continue;
+            }
+            let name = windows::core::PCWSTR(item.szName)
+                .to_string()
+                .unwrap_or_default();
+            if let Some((_, engine)) = name.split_once("_luid_") {
+                *loads.entry(engine.to_owned()).or_default() += item.FmtValue.Anonymous.doubleValue;
+            }
+        }
+        out.gpu = loads
+            .into_values()
+            .reduce(f64::max)
+            .map(|v| v.round().clamp(0., 100.) as u8);
+    }
+}
+fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
+    unsafe {
+        CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+    }
+    let mut manager = None;
+    let mut cached = None;
+    let mut counters = Counters::default();
+    let mut expanded = false;
+    let mut latest = None;
+    let mut refresh = Instant::now();
+    while let Ok(req) = rx.recv() {
+        let mut data = Data::default();
+        if let Request::Refresh(open) = req {
+            expanded = open;
+        }
+        if expanded {
+            unsafe { counters.sample(&mut data) }
+        } else if counters.query != 0 {
+            counters = Counters::default()
+        }
+        if !expanded {
+            continue;
+        }
+        if Instant::now() >= refresh {
+            latest = quota::read();
+            refresh = Instant::now() + Duration::from_secs(30);
+        }
+        data.quota = latest.filter(|q| q.reset > quota::now());
+        if manager.is_none() {
+            manager = Manager::RequestAsync().and_then(|a| a.get()).ok()
+        }
+        if let Some(session) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
+            if let Request::Media(a) = req {
+                let _ = match a {
+                    Action::Shuffle => session.TryChangeShuffleActiveAsync(
+                        !session
+                            .GetPlaybackInfo()
+                            .and_then(|i| i.IsShuffleActive()?.Value())
+                            .unwrap_or(false),
+                    ),
+                    Action::Repeat => session.TryChangeAutoRepeatModeAsync(
+                        if session
+                            .GetPlaybackInfo()
+                            .and_then(|i| i.AutoRepeatMode()?.Value())
+                            .unwrap_or(Repeat::None)
+                            == Repeat::None
+                        {
+                            Repeat::List
+                        } else {
+                            Repeat::None
+                        },
+                    ),
+                    Action::Previous => session.TrySkipPreviousAsync(),
+                    Action::Next => session.TrySkipNextAsync(),
+                    _ => session.TryTogglePlayPauseAsync(),
+                }
+                .and_then(|v| v.get());
+            }
+            data.playing = session
+                .GetPlaybackInfo()
+                .and_then(|p| p.PlaybackStatus())
+                .is_ok_and(|s| s == Playback::Playing);
+            if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|a| a.get()) {
+                data.title = props.Title().unwrap_or_default().to_string_lossy();
+                data.artist = props.Artist().unwrap_or_default().to_string_lossy();
+                let key = (
+                    data.title.clone(),
+                    data.artist.clone(),
+                    session
+                        .SourceAppUserModelId()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                );
+                if cached.as_ref().is_none_or(|(k, _)| k != &key) {
+                    cached = Some((key, cover(&props).unwrap_or_default()));
+                }
+                if let Some((_, art)) = &cached {
+                    data.cover = Arc::clone(art)
+                }
+                if let Ok(info) = session.GetPlaybackInfo() {
+                    data.shuffle = info
+                        .IsShuffleActive()
+                        .and_then(|i| i.Value())
+                        .unwrap_or(false);
+                    data.repeat = info
+                        .AutoRepeatMode()
+                        .and_then(|i| i.Value())
+                        .unwrap_or(Repeat::None)
+                        != Repeat::None;
+                }
+                if let Ok(t) = session.GetTimelineProperties() {
+                    let start = t.StartTime().unwrap_or_default().Duration;
+                    data.position = t
+                        .Position()
+                        .unwrap_or_default()
+                        .Duration
+                        .saturating_sub(start);
+                    data.duration = t
+                        .EndTime()
+                        .unwrap_or_default()
+                        .Duration
+                        .saturating_sub(start);
+                }
+            }
+        }
+        if tx.send(data).is_err() {
+            break;
+        }
+    }
+}
+const SESSION: u64 = 1500;
+struct Focus {
+    left: Duration,
+    start: Option<Instant>,
+}
+impl Focus {
+    fn new() -> Self {
+        Self {
+            left: Duration::from_secs(SESSION),
+            start: None,
+        }
+    }
+    fn remaining(&self) -> Duration {
+        self.left
+            .saturating_sub(self.start.map_or(Duration::ZERO, |s| s.elapsed()))
+    }
+    fn toggle(&mut self) {
+        self.left = self.remaining();
+        if self.start.take().is_none() {
+            if self.left.is_zero() {
+                self.left = Duration::from_secs(SESSION)
+            }
+            self.start = Some(Instant::now())
+        }
+    }
+    fn seconds(&self) -> u64 {
+        self.remaining().as_secs_f64().ceil() as u64
+    }
+}
+const W: i32 = 408;
+const H: i32 = 218;
+struct Button(i32, i32, i32, i32, Action);
+const BUTTONS: [Button; 7] = [
+    Button(120, 53, 45, 42, Action::Shuffle),
+    Button(177, 53, 45, 42, Action::Previous),
+    Button(234, 53, 45, 42, Action::Toggle),
+    Button(291, 53, 45, 42, Action::Next),
+    Button(348, 53, 45, 42, Action::Repeat),
+    Button(14, 133, 141, 70, Action::Focus),
+    Button(155, 133, 44, 70, Action::Reset),
+];
+fn hit(x: i32, y: i32) -> Option<Action> {
+    BUTTONS
+        .iter()
+        .find(|b| (b.0..b.0 + b.2).contains(&x) && (b.1..b.1 + b.3).contains(&y))
+        .map(|b| b.4)
+}
+pub struct Island {
+    pub hwnd: HWND,
+    motion: motion::Motion,
+    open: bool,
+    visible: bool,
+    leave: Instant,
+    entered: Option<Instant>,
+    tx: mpsc::SyncSender<Request>,
+    rx: mpsc::Receiver<Data>,
+    next: Instant,
+    data: Data,
+    focus: Focus,
+    dirty: bool,
+    hover: Option<Action>,
+    key: (i32, i32, u32, bool, String, String, u64),
+    surface: Option<Surface>,
+}
+impl Island {
+    pub unsafe fn new(class: &[u16], h: HWND) -> Self {
+        let hwnd = win(class, WS_EX_LAYERED, h);
+        SetWindowTextW(hwnd, w("RustDock · Cristal").as_ptr());
+        let (tx, requests) = mpsc::sync_channel(2);
+        let (results, rx) = mpsc::channel();
+        std::thread::spawn(move || worker(requests, results));
+        Self {
+            hwnd,
+            motion: motion::Motion::new(),
+            open: false,
+            visible: false,
+            leave: Instant::now(),
+            entered: None,
+            tx,
+            rx,
+            next: Instant::now(),
+            data: Data::default(),
+            focus: Focus::new(),
+            dirty: true,
+            hover: None,
+            key: Default::default(),
+            surface: None,
+        }
+    }
+    pub fn animating(&self) -> bool {
+        self.visible && (self.dirty || self.motion.fraction() < 1.)
+    }
+    fn change(&mut self, open: bool) {
+        if open != self.open {
+            self.open = open;
+            self.motion.change(open);
+            self.next = Instant::now();
+            self.dirty = true;
+            self.hover = None;
+        }
+    }
+    pub unsafe fn tick(&mut self, d: &Dock, p: POINT, full: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        if full {
+            self.entered = None;
+            if self.visible {
+                ShowWindow(self.hwnd, SW_HIDE);
+                self.visible = false;
+                self.change(false);
+                self.entered = None;
+                let _ = self.tx.try_send(Request::Refresh(false));
+            }
+            return;
+        }
+        let now = Instant::now();
+        let center = (d.area.left + d.area.right) / 2;
+        let trigger = hotspot(p.x - center, p.y - d.area.top) && GetAsyncKeyState(1) >= 0;
+        if !self.visible {
+            if !trigger {
+                self.entered = None;
+                return;
+            }
+            if self.entered.get_or_insert(now).elapsed().as_millis() < 180 {
+                return;
+            }
+            self.leave = now;
+            self.change(true);
+        }
+        let mut rect = zeroed::<RECT>();
+        GetWindowRect(self.hwnd, &mut rect);
+        let inside = trigger
+            || (self.visible
+                && PtInRect(&rect, p) != 0
+                && p.y > d.area.top + 2
+                && center == self.key.0);
+        if inside {
+            self.leave = now;
+            if self.entered.get_or_insert(now).elapsed().as_millis() >= 150
+                && GetAsyncKeyState(1) >= 0
+            {
+                self.change(true)
+            }
+        } else {
+            self.entered = None;
+            if self.leave.elapsed().as_millis() > 280 {
+                self.change(false)
+            }
+        }
+        let hover = if self.open && inside {
+            hit(
+                ((p.x - rect.left) as f32 / d.scale) as i32 - PAD,
+                ((p.y - rect.top) as f32 / d.scale) as i32 - PAD,
+            )
+        } else {
+            None
+        };
+        if self.hover != hover {
+            self.hover = hover;
+            self.dirty = true
+        }
+        if now >= self.next {
+            let _ = self.tx.try_send(Request::Refresh(self.open));
+            self.next = now + Duration::from_secs(if self.open { 1 } else { 5 })
+        }
+        while let Ok(data) = self.rx.try_recv() {
+            if self.data != data {
+                self.data = data;
+                self.dirty = true
+            }
+        }
+        if self.focus.start.is_some() && self.focus.remaining().is_zero() {
+            self.focus.start = None;
+            self.focus.left = Duration::ZERO;
+            self.dirty = true
+        }
+        let key = (
+            (d.area.left + d.area.right) / 2,
+            d.area.top,
+            d.scale.to_bits(),
+            d.light,
+            d.status.time.clone(),
+            d.status.bat.clone(),
+            self.focus.seconds(),
+        );
+        if !self.visible || key != self.key {
+            self.key = key;
+            self.dirty = true
+        }
+        self.visible = true;
+        if self.dirty {
+            self.frame(d)
+        }
+    }
+    pub unsafe fn click(&mut self, d: &Dock, p: POINT) {
+        if !self.open {
+            self.change(true);
+            return;
+        }
+        if self.motion.fraction() < 1. {
+            return;
+        }
+        let mut q = p;
+        ScreenToClient(self.hwnd, &mut q);
+        match hit(
+            (q.x as f32 / d.scale) as i32 - PAD,
+            (q.y as f32 / d.scale) as i32 - PAD,
+        ) {
+            Some(Action::Focus) => self.focus.toggle(),
+            Some(Action::Reset) => self.focus = Focus::new(),
+            Some(a) => {
+                let _ = self.tx.try_send(Request::Media(a));
+            }
+            None => return,
+        }
+        self.dirty = true;
+    }
+    pub unsafe fn frame(&mut self, d: &Dock) {
+        if !self.visible {
+            return;
+        }
+        self.dirty = self.motion.fraction() < 1.;
+        if !self.open && !self.dirty {
+            ShowWindow(self.hwnd, SW_HIDE);
+            self.visible = false;
+            self.entered = None;
+            return;
+        }
+        let t = self.motion.value().max(0.);
+        let k = d.scale;
+        let width = 238 + ((W - 238) as f32 * t).round() as i32;
+        let expanded_height = H + if self.data.quota.is_some() { 58 } else { 0 };
+        let height = 40 + ((expanded_height - 40) as f32 * t).round() as i32;
+        let v = |n: i32| (n as f32 * k).round() as i32;
+        let (a, b) = (v(width), v(height));
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.width != a || s.height != b)
+        {
+            self.surface = Some(Surface::new(a, b))
+        }
+        let c = self.surface.as_ref().unwrap();
+        let p = control::Paint::new(c, k, false);
+        p.glass(0, 0, a, b, (20. + 6. * t) * k, false);
+        let lilac = 0xc7afff;
+        let mint = 0x72ebca;
+        let wave = |x: i32, y: i32| {
+            for (i, h) in [6, 14, 22, 10, 17, 7].iter().enumerate() {
+                p.rect(
+                    (x + i as i32 * 4) as f32,
+                    (y - h / 2) as f32,
+                    2.6,
+                    *h as f32,
+                    1.3,
+                    if i < 3 { p.accent } else { lilac },
+                    1.,
+                    0.,
+                );
+            }
+        };
+        let secs = self.focus.seconds();
+        let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
+        let active = self.focus.start.is_some() || secs != SESSION;
+        if t < 0.55 {
+            wave(17, 21);
+            p.label(49, 2, 55, 37, 17, 600, false, &d.status.time, p.fg);
+            p.label(width - 65, 2, 48, 37, 14, 600, true, &d.status.bat, mint);
+            if t < 0.55 {
+                p.label(
+                    105,
+                    2,
+                    width - 173,
+                    37,
+                    13,
+                    600,
+                    true,
+                    if active {
+                        if secs == 0 {
+                            "¡Listo!"
+                        } else {
+                            &timer
+                        }
+                    } else if self.data.title.is_empty() {
+                        "Cristal"
+                    } else {
+                        &self.data.title
+                    },
+                    lilac,
+                );
+            }
+        }
+        if t >= 0.55 {
+            let zoom = t.min(1.04);
+            let p = control::Paint::new(c, k * zoom, false);
+            let x = ((width as f32 / zoom - W as f32) * 0.5).round() as i32;
+            let y = 0;
+            art(c, k * zoom, x + 16, y + 18, &self.data.cover);
+            p.label(
+                x + 126,
+                y + 12,
+                157,
+                26,
+                17,
+                600,
+                false,
+                if self.data.title.is_empty() {
+                    "Sin reproducción"
+                } else {
+                    &self.data.title
+                },
+                p.fg,
+            );
+            p.label(
+                x + 126,
+                y + 36,
+                246,
+                17,
+                12,
+                400,
+                false,
+                &self.data.artist,
+                p.sub,
+            );
+            p.label(
+                x + 282,
+                y + 14,
+                55,
+                21,
+                12,
+                600,
+                true,
+                &d.status.time,
+                p.sub,
+            );
+            p.label(x + 340, y + 14, 48, 21, 12, 600, true, &d.status.bat, mint);
+            for (i, b) in BUTTONS[..5].iter().enumerate() {
+                let cx = x + b.0 + b.2 / 2;
+                let cy = y + 74;
+                let hot = self.hover == Some(b.4);
+                let color = if hot || i == 0 && self.data.shuffle || i == 4 && self.data.repeat {
+                    p.accent
+                } else {
+                    p.fg
+                };
+                if i == 2 {
+                    for n in 0..7 {
+                        let radius = 18. + n as f32;
+                        p.rect(
+                            cx as f32 - radius,
+                            cy as f32 - radius,
+                            radius * 2.,
+                            radius * 2.,
+                            radius,
+                            p.accent,
+                            0.22 / (n + 1) as f32,
+                            2.,
+                        );
+                    }
+                    p.rect(
+                        cx as f32 - 18.,
+                        cy as f32 - 18.,
+                        36.,
+                        36.,
+                        18.,
+                        p.accent,
+                        1.,
+                        1.7,
+                    );
+                }
+                if hot {
+                    p.rect(
+                        cx as f32 - 17.,
+                        cy as f32 - 17.,
+                        34.,
+                        34.,
+                        17.,
+                        p.accent,
+                        0.23,
+                        0.,
+                    );
+                }
+                if i == 0 || i == 4 {
+                    p.label(
+                        cx - 20,
+                        cy - 20,
+                        40,
+                        40,
+                        19,
+                        500,
+                        true,
+                        if i == 0 { "⤨" } else { "⟳" },
+                        color,
+                    );
+                } else if i == 2 && self.data.playing {
+                    for off in [-5, 2] {
+                        p.rect(
+                            (cx + off) as f32,
+                            (cy - 7) as f32,
+                            3.,
+                            14.,
+                            1.4,
+                            color,
+                            1.,
+                            0.,
+                        );
+                    }
+                } else {
+                    let dir = if i == 1 { -1 } else { 1 };
+                    for j in -6i32..=6 {
+                        let len = (7 - j.abs()) as f32 * 1.6;
+                        p.rect(
+                            if dir == 1 {
+                                (cx - 4) as f32
+                            } else {
+                                (cx + 4) as f32 - len
+                            },
+                            (cy + j) as f32,
+                            len,
+                            1.1,
+                            0.,
+                            color,
+                            1.,
+                            0.,
+                        );
+                    }
+                    if i != 2 {
+                        p.rect(
+                            (cx + dir * 8 - 1) as f32,
+                            (cy - 7) as f32,
+                            2.,
+                            14.,
+                            1.,
+                            color,
+                            1.,
+                            0.,
+                        );
+                    }
+                }
+            }
+            let ratio = if self.data.duration > 0 {
+                (self.data.position as f32 / self.data.duration as f32).clamp(0., 1.)
+            } else {
+                0.
+            };
+            p.label(
+                x + 117,
+                y + 98,
+                49,
+                20,
+                11,
+                500,
+                true,
+                &timestamp(self.data.position),
+                p.sub,
+            );
+            p.label(
+                x + 342,
+                y + 98,
+                50,
+                20,
+                11,
+                500,
+                true,
+                &timestamp(self.data.duration),
+                p.sub,
+            );
+            let l = (x + 166) as f32;
+            let top = (y + 106) as f32;
+            p.rect(l, top, 174., 4., 2., p.accent, 0.28, 0.);
+            if ratio > 0. {
+                p.rect(l, top, (174. * ratio).max(4.), 4., 2., 0x30eaff, 1., 0.);
+            }
+            let pos = l + 174. * ratio;
+            p.rect(pos - 8., top - 6., 16., 16., 8., 0x5cecff, 0.18, 0.);
+            p.rect(pos - 4., top - 2., 8., 8., 4., 0xffffff, 1., 0.);
+            p.card(
+                (14 + x) as f32,
+                (132 + y) as f32,
+                185.,
+                72.,
+                18.,
+                if self.hover == Some(Action::Focus) {
+                    1.
+                } else {
+                    0.
+                },
+            );
+            p.label(
+                29 + x,
+                139 + y,
+                154,
+                21,
+                13,
+                600,
+                false,
+                if secs == 0 {
+                    "¡Sesión lista!"
+                } else {
+                    "Concentración"
+                },
+                lilac,
+            );
+            p.label(29 + x, 160 + y, 86, 34, 24, 600, false, &timer, p.fg);
+            p.label(
+                114 + x,
+                160 + y,
+                36,
+                34,
+                17,
+                600,
+                true,
+                if self.focus.start.is_some() {
+                    "Ⅱ"
+                } else {
+                    "▶"
+                },
+                lilac,
+            );
+            p.label(
+                155 + x,
+                160 + y,
+                36,
+                34,
+                22,
+                500,
+                true,
+                "↻",
+                if self.hover == Some(Action::Reset) {
+                    p.accent
+                } else {
+                    p.sub
+                },
+            );
+            p.card((209 + x) as f32, (132 + y) as f32, 185., 72., 18., 0.);
+            for (i, (name, value, col)) in [
+                ("CPU", self.data.cpu, p.accent),
+                ("GPU", self.data.gpu, mint),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let top = 142 + y + 26 * i as i32;
+                p.label(222 + x, top, 36, 24, 13, 600, false, name, p.sub);
+                p.rect(
+                    (259 + x) as f32,
+                    (top + 10) as f32,
+                    74.,
+                    5.,
+                    2.5,
+                    p.sub,
+                    0.22,
+                    0.,
+                );
+                if let Some(n) = value.filter(|n| *n > 0) {
+                    p.rect(
+                        (259 + x) as f32,
+                        (top + 10) as f32,
+                        (n as f32 * 0.74).max(5.),
+                        5.,
+                        2.5,
+                        col,
+                        1.,
+                        0.,
+                    )
+                }
+                p.label(
+                    336 + x,
+                    top,
+                    50,
+                    24,
+                    13,
+                    600,
+                    true,
+                    &value.map_or("—".into(), |n| format!("{n}%")),
+                    col,
+                );
+            }
+            if let Some(q) = self.data.quota {
+                let col = if q.remaining < 15 { 0xffb085 } else { mint };
+                p.card((14 + x) as f32, 214., 380., 48., 16., 0.);
+                p.label(
+                    28 + x,
+                    216,
+                    150,
+                    23,
+                    14,
+                    600,
+                    false,
+                    "Codex · semanal",
+                    p.fg,
+                );
+                let age = quota::now().saturating_sub(q.observed);
+                let label = if age >= 86400 {
+                    format!("Hace {} d", age / 86400)
+                } else {
+                    format!("Lectura {:02}:{:02}", q.hour, q.minute)
+                };
+                p.label(28 + x, 238, 152, 19, 12, 400, false, &label, p.sub);
+                p.label(
+                    280 + x,
+                    218,
+                    104,
+                    40,
+                    14,
+                    600,
+                    true,
+                    &format!("{} % libre", q.remaining),
+                    col,
+                );
+                p.rect((166 + x) as f32, 235., 114., 6., 3., p.sub, 0.22, 0.);
+                if q.remaining > 0 {
+                    p.rect(
+                        (166 + x) as f32,
+                        235.,
+                        (1.14 * q.remaining as f32).max(6.),
+                        6.,
+                        3.,
+                        col,
+                        1.,
+                        0.,
+                    );
+                }
+            }
+        }
+        let out = glow(c, k, t);
+        out.show(
+            self.hwnd,
+            self.key.0 - out.width / 2,
+            self.key.1 - ((1. - t.min(1.)) * out.height as f32) as i32,
+        );
+        if IsWindowVisible(self.hwnd) == 0 {
+            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+#[test]
+fn controls() {
+    assert_eq!(hit(256, 74), Some(Action::Toggle));
+    assert_eq!(hit(175, 177), Some(Action::Reset));
+    assert_eq!(hit(205, 170), None);
+    let mut f = Focus::new();
+    f.toggle();
+    f.start = Some(Instant::now() - Duration::from_secs(45));
+    f.toggle();
+    assert_eq!(f.seconds(), 1455);
+    f.toggle();
+    f.start = Some(Instant::now() - Duration::from_secs(SESSION));
+    assert_eq!(f.seconds(), 0);
+}
+
+fn hotspot(dx: i32, dy: i32) -> bool {
+    (-120..120).contains(&dx) && (0..3).contains(&dy)
+}
+#[test]
+fn trigger_bounds() {
+    assert!(hotspot(0, 0));
+    assert!(hotspot(119, 2));
+    assert!(hotspot(-120, 0));
+    assert!(!hotspot(120, 0));
+    assert!(!hotspot(-121, 0));
+    assert!(!hotspot(0, 3));
+}
+use std::sync::Arc;
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as Properties;
+use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
+const PAD: i32 = 12;
+fn cover(props: &Properties) -> windows::core::Result<Arc<[u8]>> {
+    use windows::Graphics::Imaging::*;
+    let stream = props.Thumbnail()?.OpenReadAsync()?.get()?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
+    let transform = BitmapTransform::new()?;
+    let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
+    let side = w.min(h);
+    if side == 0 || w.max(h) > side.saturating_mul(10) {
+        return Ok(Arc::from([]));
+    }
+    let width = (w as u64 * 192 / side as u64) as u32;
+    let height = (h as u64 * 192 / side as u64) as u32;
+    transform.SetScaledWidth(width)?;
+    transform.SetScaledHeight(height)?;
+    transform.SetBounds(BitmapBounds {
+        X: (width - 192) / 2,
+        Y: (height - 192) / 2,
+        Width: 192,
+        Height: 192,
+    })?;
+    let bytes = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &transform,
+            ExifOrientationMode::IgnoreExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .get()?
+        .DetachPixelData()?;
+    Ok(Arc::from(bytes.as_slice()))
+}
+fn timestamp(n: i64) -> String {
+    let s = n.max(0) / 10_000_000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+unsafe fn art(c: &Surface, k: f32, x: i32, y: i32, bytes: &[u8]) {
+    let size = (94. * k).round() as i32;
+    let left = (x as f32 * k).round() as i32;
+    let top = (y as f32 * k).round() as i32;
+    for j in 0..size {
+        for i in 0..size {
+            let (u, v) = (i + left, j + top);
+            if u < 0 || v < 0 || u >= c.width || v >= c.height {
+                continue;
+            }
+            let r = 17. * k;
+            let dx = (r - i.min(size - i - 1) as f32).max(0.);
+            let dy = (r - j.min(size - j - 1) as f32).max(0.);
+            let a = (r - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+            let idx = ((j * 192 / size) * 192 + i * 192 / size) as usize * 4;
+            let color = if bytes.len() == 192 * 192 * 4 {
+                u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap())
+            } else {
+                let (s, t) = (i as f32 / size as f32, j as f32 / size as f32);
+                let sky = control::blend(0x11385b, 0xb898ec, t);
+                let ridge = 0.59 - 0.32 * (s * 4.).sin().abs() + 0.04 * (s * 24.).sin();
+                if t > 0.72 {
+                    control::blend(0x508ba8, 0x081929, t * 3. - 2.15)
+                } else if t > ridge + 0.17 {
+                    0x102a42
+                } else if t > ridge {
+                    control::blend(0xbdeaff, 0x25405e, (t - ridge) * 9.)
+                } else {
+                    sky
+                }
+            };
+            control::ink(c.data.add((v * c.width + u) as usize), color, a);
+        }
+    }
+}
+// Premultiplied alpha halo. Only the perimeter requires distance calculations.
+unsafe fn glow(c: &Surface, k: f32, t: f32) -> Surface {
+    let pad = (PAD as f32 * k).round() as i32;
+    let out = Surface::new(c.width + pad * 2, c.height + pad * 2);
+    let r = (20. + 6. * t) * k;
+    for j in 0..out.height {
+        let y = j - pad;
+        let dy = r - y.min(c.height - 1 - y) as f32;
+        if y >= 0 && y < c.height {
+            std::ptr::copy_nonoverlapping(
+                c.data.add((y * c.width) as usize),
+                out.data.add((j * out.width + pad) as usize),
+                c.width as usize,
+            );
+        }
+        let mut i = 0;
+        while i < out.width {
+            let x = i - pad;
+            let dx = r - x.min(c.width - 1 - x) as f32;
+            if dy < r - 10. * k && dx < r - 10. * k {
+                i = (i + 1).max(pad + c.width - (10. * k).ceil() as i32);
+                continue;
+            }
+            let d = ((if dx > 0. && dy > 0. {
+                (dx * dx + dy * dy).sqrt()
+            } else {
+                dx.max(dy)
+            }) - r)
+                / k;
+            let u = i as f32 / out.width as f32;
+            let col = control::blend(0x21eaff, 0xc08aff, (u - 0.28) * 1.55);
+            let dst = out.data.add((j * out.width + i) as usize);
+            let light = (1. - d.abs() / 12.).max(0.).powi(3);
+            let edge = (1. - (d + 0.35).abs() / 1.25).max(0.);
+            if d > 0.5 {
+                *dst = control::alpha(col, light * 0.56)
+            } else {
+                control::ink(dst, col, light * 0.18)
+            }
+            control::ink(dst, col, edge * 0.92);
+            i += 1;
+        }
+    }
+    out
+}
