@@ -426,6 +426,18 @@ fn identical_rows() {
     }
 }
 
+pub struct Prepared {
+    target: HWND,
+    close: bool,
+    shot: Rc<Shot>,
+    _pause: Option<NativePause>,
+}
+impl Prepared {
+    pub fn expired(&self) -> bool {
+        self.shot.time.elapsed().as_millis() > 650
+    }
+}
+
 pub struct Flight {
     pub target: HWND,
     overlay: HWND,
@@ -441,6 +453,7 @@ pub struct Flight {
     handoff: Option<Instant>,
     pause: Option<NativePause>,
     waiting: bool,
+    closing: bool,
 }
 impl Drop for Flight {
     fn drop(&mut self) {
@@ -516,6 +529,7 @@ impl Flight {
             handoff: None,
             pause: None,
             waiting: false,
+            closing: false,
         };
         if !f.draw(if restoring { 1. } else { 0. }) {
             return None;
@@ -682,14 +696,26 @@ unsafe fn restore(h: HWND) {
 
 impl Dock {
     pub unsafe fn travel(&mut self, h: HWND, i: usize, minimize: bool, external: bool) {
-        // Never compete with Windows if another program initiated the transition.
-        if external {
+        // A minimize initiated outside the dock may already be in progress.
+        // Never resubmit it or synthesize artwork after the real window disappeared.
+        if external
+            && (!minimize
+                || self.flight.is_some()
+                || IsIconic(h) != 0
+                || GetForegroundWindow() != h)
+        {
             return;
         }
         // Reverse in place if the user clicks again mid-flight. Reusing the
         // same frame avoids a gap and a second full-size capture.
         if let Some(f) = self.flight.as_mut() {
-            if f.target == h && f.handoff.is_none() && !minimize && IsIconic(h) != 0 && f.valid() {
+            if !f.closing
+                && f.target == h
+                && f.handoff.is_none()
+                && !minimize
+                && IsIconic(h) != 0
+                && f.valid()
+            {
                 let elapsed = if f.waiting {
                     0.
                 } else {
@@ -756,6 +782,9 @@ impl Dock {
                             == MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
                 })
             };
+            if external && shot.is_none() {
+                return;
+            }
             let shot = shot.or_else(|| Shot::artwork(h, &self.apps[i], self.light));
             if let Some(shot) = shot {
                 if let Some(pause) = NativePause::acquire(h) {
@@ -781,7 +810,9 @@ impl Dock {
                             }
                             self.origins.insert(key, shot);
                             f.waiting = true;
-                            ShowWindowAsync(h, SW_MINIMIZE);
+                            if !external {
+                                ShowWindowAsync(h, SW_MINIMIZE);
+                            }
                         }
                         f.start = Instant::now();
                         self.flight = Some(f);
@@ -790,15 +821,179 @@ impl Dock {
                 }
             }
         }
+        if external {
+            return;
+        }
         if minimize {
             ShowWindowAsync(h, SW_MINIMIZE);
         } else {
             restore(h);
         }
     }
+
+    pub unsafe fn prepare_caption(&mut self, h: HWND, p: POINT, client_close: bool) {
+        if self.flight.is_some()
+            || h != GetForegroundWindow()
+            || IsIconic(h) != 0
+            || !motion::enabled()
+        {
+            return;
+        }
+        let Some(r) = geometry(h) else { return };
+        let close = if client_close {
+            true
+        } else {
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as i32;
+            if p.y < r.top
+                || p.y > r.top + 60 * dpi / 96
+                || (p.x < r.right - 190 * dpi / 96 && p.x > r.left + 190 * dpi / 96)
+            {
+                return;
+            }
+            let pos = ((p.y as u16 as u32) << 16) | (p.x as u16 as u32);
+            let mut hit = 0;
+            if SendMessageTimeoutW(
+                h,
+                WM_NCHITTEST,
+                0,
+                pos as isize,
+                SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                5,
+                &mut hit,
+            ) == 0
+            {
+                return;
+            }
+            match hit as u32 {
+                HTMINBUTTON => false,
+                HTCLOSE => true,
+                _ => return,
+            }
+        };
+        let mut affinity = 0;
+        if GetWindowDisplayAffinity(h, &mut affinity) == 0
+            || affinity != 0
+            || IsHungAppWindow(h) != 0
+        {
+            return;
+        }
+        if let Some(shot) = Shot::capture(h, r, self.h) {
+            self.prepared = None;
+            self.prepared = Some(Prepared {
+                target: h,
+                close,
+                shot,
+                _pause: NativePause::acquire(h),
+            });
+        }
+    }
+    pub unsafe fn caption_transition(&mut self, h: HWND, close: bool) -> bool {
+        let Some(item) = self.prepared.as_ref() else {
+            return false;
+        };
+        if item.target != h || item.close != close || item.expired() || self.flight.is_some() {
+            return false;
+        }
+        let Some(item) = self.prepared.take() else {
+            return false;
+        };
+        if close {
+            if IsWindowVisible(h) != 0 {
+                return false;
+            }
+            let mut anchor = item.shot.rect;
+            anchor.top = anchor.bottom - 1;
+            if let Some(mut f) = Flight::new(h, item.shot, anchor, false, self.h) {
+                f.closing = true;
+                self.flight = Some(f);
+                return true;
+            }
+        } else if let Some(i) = self.apps.iter().position(|a| a.wins.contains(&h)) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid != item.shot.pid {
+                return false;
+            }
+            let cx = self.left + self.center(i);
+            let cy = self.bottom - self.bar / 2;
+            let anchor = RECT {
+                left: cx - 12,
+                top: cy - 12,
+                right: cx + 12,
+                bottom: cy + 12,
+            };
+            if let Some(mut f) = Flight::new(h, item.shot.clone(), anchor, false, self.h) {
+                f.waiting = true;
+                f.pause = item._pause;
+                if self
+                    .origins
+                    .values()
+                    .map(|s| s.pixels.width * s.pixels.height * 4)
+                    .sum::<i32>()
+                    + item.shot.pixels.width * item.shot.pixels.height * 4
+                    <= 24 * 1024 * 1024
+                    && self.origins.len() < 4
+                {
+                    self.origins.insert(h as usize, item.shot);
+                }
+                self.flight = Some(f);
+                return true;
+            }
+        }
+        false
+    }
+    pub unsafe fn close_with_fade(&mut self, h: HWND, pid: u32) {
+        let mut affinity = 0;
+        let candidate = if self.flight.is_none()
+            && motion::enabled()
+            && GetForegroundWindow() == h
+            && IsIconic(h) == 0
+            && IsHungAppWindow(h) == 0
+            && GetWindowDisplayAffinity(h, &mut affinity) != 0
+            && affinity == 0
+        {
+            geometry(h)
+                .and_then(|r| Shot::capture(h, r, self.h))
+                .filter(|s| s.pid == pid)
+        } else {
+            None
+        };
+        if let Some(shot) = candidate {
+            let mut anchor = shot.rect;
+            anchor.top = anchor.bottom - 1;
+            if let Some(mut f) = Flight::new(h, shot, anchor, false, self.h) {
+                f.closing = true;
+                f.waiting = true;
+                f.pause = NativePause::acquire(h);
+                if tray::close_app(h, pid) {
+                    f.start = Instant::now();
+                    self.flight = Some(f);
+                }
+                return;
+            }
+        }
+        tray::close_app(h, pid);
+    }
     pub unsafe fn advance_flight(&mut self) {
         if let Some(f) = &mut self.flight {
-            if f.handoff.is_some() {
+            if f.closing {
+                if f.waiting && f.valid() {
+                    // A save prompt, a veto or a slow app must immediately regain its UI.
+                    if f.start.elapsed().as_millis() < 75 && GetForegroundWindow() == f.target {
+                        return;
+                    }
+                } else {
+                    if f.waiting {
+                        f.pause.take();
+                        f.waiting = false;
+                        f.start = Instant::now();
+                    }
+                    let alpha = close_alpha(f.start.elapsed().as_secs_f32());
+                    if alpha > 0 && f.present(null(), null(), alpha) {
+                        return;
+                    }
+                }
+            } else if f.handoff.is_some() {
                 if f.handing_off() {
                     return;
                 }
@@ -1195,6 +1390,7 @@ fn stress_funnel() {
                 handoff: None,
                 pause: None,
                 waiting: false,
+                closing: false,
             };
             let mut samples = vec![];
             for k in (0..=60).chain((0..60).rev()) {
@@ -1233,4 +1429,16 @@ fn black_gpu_frame_is_not_a_capture() {
     assert!(!has_pixels(&[0xff000000; 1024]));
     assert!(!has_pixels(&[0; 1024]));
     assert!(has_pixels(&[0xff131824; 1024]));
+}
+
+fn close_alpha(elapsed: f32) -> u8 {
+    (255. * (1. - (elapsed / 0.135).clamp(0., 1.)).powi(2)).round() as u8
+}
+#[test]
+fn close_fades_without_rebound() {
+    assert_eq!(close_alpha(0.), 255);
+    assert_eq!(close_alpha(0.135), 0);
+    assert!(
+        (1..200).all(|ms| close_alpha(ms as f32 / 1000.) <= close_alpha((ms - 1) as f32 / 1000.))
+    );
 }

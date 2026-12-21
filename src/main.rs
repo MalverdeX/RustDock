@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod rustframe;
 mod clock;
 mod control;
 mod events;
@@ -14,6 +15,7 @@ mod session;
 mod strip;
 mod tray;
 mod updates;
+mod webapp;
 use std::{
     env, fs,
     mem::{size_of, zeroed},
@@ -1547,18 +1549,6 @@ fn startup() -> PathBuf {
     PathBuf::from(env::var_os("APPDATA").unwrap())
         .join(r"Microsoft\Windows\Start Menu\Programs\Startup\RustDock.lnk")
 }
-fn toggle_start() {
-    let s = startup();
-    if s.exists() {
-        let _ = fs::remove_file(s);
-    } else {
-        let _ = fs::copy(
-            s.parent().unwrap().parent().unwrap().join("RustDock.lnk"),
-            s,
-        );
-    }
-}
-
 // A short dwell in the middle, a more deliberate one under the outer icons.
 // Use the existing idle tick. Sliding along the edge must not count as resting.
 #[derive(Default)]
@@ -1620,6 +1610,7 @@ struct Dock {
     pins: Vec<rf_tray::trayhost::TrayIcon>,
     pin_hot: Option<usize>,
     flight: Option<flight::Flight>,
+    prepared: Option<flight::Prepared>,
     origins: std::collections::HashMap<usize, std::rc::Rc<flight::Shot>>,
     status: Status,
     part: u8,
@@ -1689,6 +1680,9 @@ impl Dock {
         let mut v: Vec<(String, String, HWND)> = vec![];
         EnumWindows(Some(collect), &mut v as *mut _ as _);
         for (key, path, hwnd) in &mut v {
+            if webapp::classify(key, path, *hwnd) {
+                continue;
+            }
             if let Some(pin) = resolve_pin(path, &self.apps[..self.n], || launch_image(*hwnd)) {
                 if key != pin {
                     key.clear();
@@ -1750,7 +1744,7 @@ impl Dock {
                     continue;
                 }
                 let name = stem(p);
-                let mut a = App::resolve(&name, p, k, p, *window);
+                let mut a = App::resolve(&name, p, k, webapp::image(k, p), *window);
                 if p.contains(r"\WindowsApps\") {
                     if let Some(link) = app_link(*window) {
                         if link
@@ -2548,6 +2542,7 @@ impl Dock {
         }
         add(4, "Tema claro", self.light);
         add(5, "Ampliar iconos", self.zoom);
+        add(18, "RustFrame · Al abrir apps", rustframe::enabled());
         add(6, "Ocultar automáticamente", self.auto);
         add(7, "Seguir al puntero", self.follow);
         add(8, "Vista previa al pasar el mouse", self.previews);
@@ -2559,7 +2554,7 @@ impl Dock {
         add(12, "Grande", self.size == 72);
         add(0, "", false);
         add(15, "Barra de Windows", self.native);
-        add(13, "Iniciar con Windows", startup().exists());
+        add(13, "Iniciar con Windows", session::enabled());
         let available = read("update-version.txt");
         let version = available.trim();
         let label = if version.starts_with('v')
@@ -2591,6 +2586,7 @@ impl Dock {
             }
             4 => self.light = !self.light,
             5 => self.zoom = !self.zoom,
+            18 => rustframe::toggle(),
             6 => self.auto = !self.auto,
             7 => self.follow = !self.follow,
             8 => self.previews = !self.previews,
@@ -2616,7 +2612,11 @@ impl Dock {
                     );
                 }
             }
-            13 => toggle_start(),
+            13 => {
+                if let Err(e) = session::toggle() {
+                    MessageBoxW(self.h, w(&format!("Windows no confirmó el cambio de inicio automático.\n{e}")).as_ptr(), w("RustDock").as_ptr(), MB_ICONWARNING);
+                }
+            }
             14 => PostQuitMessage(0),
             100..=111 => {
                 let h = self.apps[idx.unwrap()].wins[(action - 100) as usize];
@@ -2858,6 +2858,7 @@ fn main() {
             pins: vec![],
             pin_hot: None,
             flight: None,
+            prepared: None,
             origins: Default::default(),
             status: panel.clock.clone(),
             part: 0,
@@ -3189,6 +3190,24 @@ fn main() {
                 break;
             }
             GetCursorPos(&mut p);
+            // RustFrame clients can request the funnel before the OS hides their HWND.
+            if msg.message == WM_APP + 92 || msg.message == WM_APP + 93 {
+                let target = msg.lParam as HWND;
+                let mut pid = 0;
+                GetWindowThreadProcessId(target, &mut pid);
+                if target == GetForegroundWindow() && pid != 0 && pid as usize == msg.wParam
+                    && IsIconic(target) == 0 && d.flight.is_none()
+                {
+                    if let Some(i) = d.apps.iter().position(|a| a.wins.contains(&target)) {
+                        if msg.message == WM_APP + 93 {
+                            d.prepare_caption(target, p, true);
+                        } else {
+                            d.travel(target, i, true, false);
+                        }
+                    }
+                }
+                continue;
+            }
             if msg.hwnd == island.hwnd && island.pointer(&d, &msg) {
                 continue;
             }
@@ -3292,12 +3311,21 @@ fn main() {
                 let known = d.apps.iter().any(|a| a.wins.contains(&target));
                 if msg.message == events::CHANGED {
                     match msg.wParam as u32 {
+                        EVENT_SYSTEM_CAPTURESTART => {
+                            if known { d.prepare_caption(target, p, false); }
+                            continue;
+                        }
+                        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
+                            d.caption_transition(target, true);
+                            if !known { continue; }
+                        }
                         EVENT_SYSTEM_MINIMIZESTART if known => {
+                            if d.caption_transition(target, false) { continue; }
                             if let Some(i) = d.apps.iter().position(|a| a.wins.contains(&target)) {
                                 d.travel(target, i, true, true);
                             }
                         }
-                        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED
+                        EVENT_OBJECT_CLOAKED
                             if !known =>
                         {
                             continue
@@ -3340,7 +3368,7 @@ fn main() {
                     GetWindowThreadProcessId(t.hwnd, &mut pid);
                     if pid != 0 && pid == t.pid {
                         if t.close {
-                            tray::close_app(t.hwnd, t.pid);
+                            d.close_with_fade(t.hwnd, t.pid);
                         } else {
                             if let Some(i) = d.apps.iter().position(|a| a.wins.contains(&t.hwnd)) {
                                 d.travel(t.hwnd, i, false, false);
@@ -3467,6 +3495,7 @@ fn main() {
                 match msg.message {
                     WM_TIMER => {
                         if msg.wParam == 1 {
+                            if d.prepared.as_ref().is_some_and(|item| item.expired()) { d.prepared=None; }
                             island.tick(&d, p, d.fullscreen);
                         }
                         updates::poll(&mut next_update);
@@ -3554,7 +3583,7 @@ fn main() {
                             ReleaseCapture();
                             if confirmed {
                                 d.hide_preview();
-                                tray::close_app(target, pid);
+                                d.close_with_fade(target, pid);
                                 d.hot = None;
                                 d.dirty = true;
                                 d.pending = true;

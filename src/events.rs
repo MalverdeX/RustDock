@@ -40,7 +40,8 @@ impl Watch {
         let mut hooks = vec![];
         for (lo, hi) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART),
+            (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
@@ -75,7 +76,7 @@ impl Watch {
         }
     }
     pub fn available(&self) -> bool {
-        self.hooks.len() == 5
+        self.hooks.len() == 6
     }
     pub fn shell_message(&self, msg: &MSG) -> bool {
         self.shell != 0

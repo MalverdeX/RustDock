@@ -442,18 +442,21 @@ impl PlayerVolume {
         });
         (!self.handles.is_empty()).then_some((level * 100.).round() as u8)
     }
-    pub unsafe fn set(&self, source: &str, n: u8) {
-        if source != self.source {
-            return;
+    pub unsafe fn set(&self, source: &str, n: u8) -> bool {
+        if source != self.source || self.handles.is_empty() {
+            return false;
         }
+        let mut ok = true;
         for v in &self.handles {
-            if v.SetMasterVolume(n.min(100) as f32 / 100., null()).is_ok()
-                && n > 0
-                && v.GetMute().is_ok_and(|m| m.as_bool())
-            {
-                let _ = v.SetMute(false, null());
+            if v.SetMasterVolume(n.min(100) as f32 / 100., null()).is_err() {
+                ok = false;
+                continue;
+            }
+            if n > 0 && v.GetMute().is_ok_and(|m| m.as_bool()) {
+                ok &= v.SetMute(false, null()).is_ok();
             }
         }
+        ok
     }
 }
 unsafe fn package_matches(pid: u32, id: &str) -> bool {

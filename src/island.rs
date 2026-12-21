@@ -11,7 +11,7 @@ struct Data {
     quota: Option<quota::Quota>,
     cover: Arc<[u8]>,
     track: (String, String, String),
-    volume: Option<u8>,
+
     seekable: bool,
     position: i64,
     duration: i64,
@@ -40,7 +40,6 @@ enum Action {
     Power,
 }
 enum Request {
-    Volume(String, u8),
     Refresh(bool),
     Media(Action),
     Seek((String, String, String), i64),
@@ -139,18 +138,11 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
     let mut latest = None;
     let mut tracker = quota::Tracker::default();
     let mut refresh = Instant::now();
-    let mut volume = mixer::PlayerVolume::default();
+
     while let Ok(req) = rx.recv() {
-        if let Request::Volume(id, n) = req {
-            unsafe { volume.set(&id, n) }
-            continue;
-        }
         let mut data = Data::default();
         if let Request::Refresh(open) = req {
             expanded = open;
-            if !open {
-                volume = mixer::PlayerVolume::default();
-            }
         }
         if expanded {
             unsafe { counters.sample(&mut data) }
@@ -214,7 +206,7 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
                         .to_string_lossy(),
                 );
                 data.track = key.clone();
-                data.volume = unsafe { volume.refresh(&key.2) };
+
                 if cached.as_ref().is_none_or(|(k, _)| k != &key) {
                     cached = Some((key, cover(&props).unwrap_or_default()));
                 }
@@ -494,9 +486,142 @@ fn seek_limits() {
     assert_eq!(seek_target(10, 300, 300, 0, 0), 310);
 }
 
+// Audio runs in its own COM apartment thread. Reads and writes carry a
+// revision so delayed mixer samples cannot undo more recent input.
+struct AudioRequest {
+    source: String,
+    revision: u64,
+    level: Option<u8>,
+}
+impl AudioRequest {
+    fn merge(&mut self, next: Self) {
+        if self.source != next.source || next.level.is_some() || self.level.is_none() {
+            *self = next;
+        }
+    }
+}
+
+struct AudioControl {
+    tx: mpsc::Sender<AudioRequest>,
+    rx: mpsc::Receiver<(u64, Option<u8>)>,
+    source: String,
+    revision: u64,
+    level: Option<u8>,
+}
+impl AudioControl {
+    fn new() -> Self {
+        let (tx, requests) = mpsc::channel::<AudioRequest>();
+        let (results, rx) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let hr = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+            if hr < 0 {
+                return;
+            }
+            let mut audio = mixer::PlayerVolume::default();
+            let mut pending = None;
+            while let Some(mut req) = pending.take().or_else(|| requests.recv().ok()) {
+                // Skip obsolete positions if an audio driver was busy.
+                for newer in requests.try_iter() {
+                    if newer.source != req.source {
+                        pending = Some(newer);
+                        break;
+                    }
+                    req.merge(newer);
+                }
+                if let Some(n) = req.level {
+                    if !audio.set(&req.source, n) {
+                        audio.refresh(&req.source);
+                        if !audio.set(&req.source, n) {
+                            let _ = results.send((req.revision, None));
+                        }
+                    }
+                } else {
+                    let level = audio.refresh(&req.source);
+                    let _ = results.send((req.revision, level));
+                }
+            }
+            drop(audio);
+            CoUninitialize();
+        });
+        Self {
+            tx,
+            rx,
+            source: String::new(),
+            revision: 0,
+            level: None,
+        }
+    }
+    fn request(&self, level: Option<u8>) {
+        let _ = self.tx.send(AudioRequest {
+            source: self.source.clone(),
+            revision: self.revision,
+            level,
+        });
+    }
+    fn bind(&mut self, source: &str) {
+        if self.source != source {
+            self.source = source.to_owned();
+            self.revision = self.revision.wrapping_add(1);
+            self.level = None;
+            self.request(None);
+        }
+    }
+    fn set(&mut self, n: u8) {
+        self.revision = self.revision.wrapping_add(1);
+        self.level = Some(n);
+        self.request(Some(n));
+    }
+    fn update(&mut self, dragging: bool) -> bool {
+        let old = self.level;
+        for (rev, n) in self.rx.try_iter() {
+            if rev == self.revision && !dragging {
+                self.level = n;
+            }
+        }
+        self.level != old
+    }
+}
+#[test]
+fn audio_latest_input_wins() {
+    let cmd = |s: &str, level| AudioRequest {
+        source: s.to_owned(),
+        revision: 1,
+        level,
+    };
+    let mut req = cmd("a", None);
+    for n in 0..=100 {
+        req.merge(cmd("a", Some(n)));
+    }
+    req.merge(cmd("a", None));
+    assert_eq!(req.level, Some(100));
+    req.merge(cmd("b", None));
+    assert_eq!(req.level, None);
+    assert_eq!(req.source, "b");
+}
+#[test]
+fn audio_ignores_old_reads() {
+    let (tx, _requests) = mpsc::channel();
+    let (results, rx) = mpsc::channel();
+    let mut control = AudioControl {
+        tx,
+        rx,
+        source: "a".into(),
+        revision: 0,
+        level: Some(50),
+    };
+    control.set(23);
+    results.send((0, Some(80))).unwrap();
+    assert!(!control.update(false));
+    assert_eq!(control.level, Some(23));
+    control.bind("b");
+    results.send((1, Some(23))).unwrap();
+    assert!(!control.update(false));
+    assert_eq!(control.level, None);
+}
+
 pub struct Island {
     drag_volume: bool,
-    pending_volume: Option<(String, u8)>,
+    audio: AudioControl,
     drag_time: Option<i64>,
     pub hwnd: HWND,
     motion: motion::Motion,
@@ -537,7 +662,7 @@ impl Island {
             hover: None,
             drag_time: None,
             drag_volume: false,
-            pending_volume: None,
+            audio: AudioControl::new(),
             key: Default::default(),
             surface: None,
         }
@@ -548,6 +673,9 @@ impl Island {
     fn change(&mut self, open: bool) {
         if open != self.open {
             self.open = open;
+            if !open {
+                self.audio.bind("");
+            }
             self.motion.change(open);
             self.next = Instant::now();
             self.dirty = true;
@@ -623,17 +751,21 @@ impl Island {
             self.hover = hover;
             self.dirty = true
         }
-        self.flush_volume();
+        if self.audio.update(self.drag_volume) {
+            self.dirty = true;
+        }
         if now >= self.next {
+            if self.open && !self.drag_volume && !self.audio.source.is_empty() {
+                self.audio.request(None);
+            }
             let _ = self.tx.try_send(Request::Refresh(self.open));
             self.next = now + Duration::from_secs(if self.open { 1 } else { 5 })
         }
-        while let Ok(mut data) = self.rx.try_recv() {
-            if self.drag_volume && self.data.track.2 == data.track.2 && data.volume.is_some() {
-                data.volume = self.data.volume;
+        while let Ok(data) = self.rx.try_recv() {
+            if self.open {
+                self.audio.bind(&data.track.2);
             }
             if self.data.track.2 != data.track.2
-                || (self.drag_volume && data.volume.is_none())
                 || (self.drag_time.is_some() && (self.data.track != data.track || !data.seekable))
             {
                 self.cancel_seek();
@@ -675,18 +807,9 @@ impl Island {
             (pt.y as f32 / d.scale).round() as i32 - PAD,
         )
     }
-    fn flush_volume(&mut self) {
-        if let Some((id, n)) = self.pending_volume.as_ref() {
-            if self.tx.try_send(Request::Volume(id.clone(), *n)).is_ok() {
-                self.pending_volume = None;
-            }
-        }
-    }
     fn change_volume(&mut self, n: u8) {
-        if self.data.volume != Some(n) {
-            self.data.volume = Some(n);
-            self.pending_volume = Some((self.data.track.2.clone(), n));
-            self.flush_volume();
+        if self.audio.level != Some(n) {
+            self.audio.set(n);
             self.dirty = true;
         }
     }
@@ -704,7 +827,7 @@ impl Island {
             WM_LBUTTONDOWN if self.open && self.motion.fraction() >= 1. => {
                 let (x, y) = self.local_point(d, msg.pt);
                 if volume_hit(x, y) {
-                    if self.data.volume.is_some() {
+                    if self.audio.level.is_some() {
                         SetCapture(self.hwnd);
                         if GetCapture() == self.hwnd {
                             self.drag_volume = true;
@@ -739,7 +862,7 @@ impl Island {
             WM_MOUSEWHEEL if self.open && self.motion.fraction() >= 1. => {
                 let (x, y) = self.local_point(d, msg.pt);
                 if volume_hit(x, y) {
-                    if let Some(n) = self.data.volume {
+                    if let Some(n) = self.audio.level {
                         let step = (msg.wParam >> 16) as i16 as i32;
                         self.change_volume((n as i32 + step.signum() * 3).clamp(0, 100) as u8);
                     }
@@ -916,7 +1039,7 @@ impl Island {
             art(c, k * zoom, x + 16, y + 26, &self.data.cover);
             let vx = (x + 108) as f32;
             p.rect(vx - 3., 19., 6., 78., 3., p.sub, 0.28, 0.);
-            if let Some(n) = self.data.volume {
+            if let Some(n) = self.audio.level {
                 let vy = 94. - n as f32 * 0.72;
                 p.rect(vx - 3., vy - 3., 6., 100. - vy, 3., lilac, 1., 0.);
                 let r = if self.drag_volume { 6. } else { 4.5 };
