@@ -135,10 +135,6 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
     let mut cached = None;
     let mut counters = Counters::default();
     let mut expanded = false;
-    let mut latest = None;
-    let mut tracker = quota::Tracker::default();
-    let mut refresh = Instant::now();
-
     while let Ok(req) = rx.recv() {
         let mut data = Data::default();
         if let Request::Refresh(open) = req {
@@ -151,14 +147,6 @@ fn worker(rx: mpsc::Receiver<Request>, tx: mpsc::Sender<Data>) {
         }
         if !expanded {
             continue;
-        }
-        if Instant::now() >= refresh {
-            latest = quota::read();
-            refresh = Instant::now() + Duration::from_secs(30);
-        }
-        data.quota = latest.filter(|q| q.reset > quota::now());
-        if let Some(q) = data.quota.as_mut() {
-            q.working = tracker.working();
         }
         if manager.is_none() {
             manager = Manager::RequestAsync().and_then(|a| a.get()).ok()
@@ -620,6 +608,7 @@ fn audio_ignores_old_reads() {
 }
 
 pub struct Island {
+    quota_monitor: quota::Monitor,
     drag_volume: bool,
     audio: AudioControl,
     drag_time: Option<i64>,
@@ -648,6 +637,7 @@ impl Island {
         std::thread::spawn(move || worker(requests, results));
         Self {
             hwnd,
+            quota_monitor: quota::Monitor::new(),
             motion: motion::Motion::new(),
             open: false,
             visible: false,
@@ -708,6 +698,12 @@ impl Island {
         let now = Instant::now();
         let center = (d.area.left + d.area.right) / 2;
         let trigger = hotspot(p.x - center, p.y - d.area.top) && GetAsyncKeyState(1) >= 0;
+        if trigger || self.open {
+            if let Some(update) = self.quota_monitor.refresh() {
+                self.data.quota = update;
+                self.dirty = true;
+            }
+        }
         if !self.visible {
             if !trigger {
                 self.entered = None;
@@ -761,7 +757,8 @@ impl Island {
             let _ = self.tx.try_send(Request::Refresh(self.open));
             self.next = now + Duration::from_secs(if self.open { 1 } else { 5 })
         }
-        while let Ok(data) = self.rx.try_recv() {
+        while let Ok(mut data) = self.rx.try_recv() {
+            data.quota = self.data.quota;
             if self.open {
                 self.audio.bind(&data.track.2);
             }

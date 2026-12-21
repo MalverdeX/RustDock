@@ -1,6 +1,6 @@
 [package]
 name="RustDock"
-version="1.14.3"
+version="1.14.4"
 license="MIT"
 edition="2021"
 [dependencies]

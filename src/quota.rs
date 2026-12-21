@@ -108,14 +108,6 @@ fn recent(dir: &Path, depth: usize, files: &mut Vec<(SystemTime, std::path::Path
         }
     }
 }
-fn last(path: &Path) -> Option<Quota> {
-    let mut file = fs::File::open(path).ok()?;
-    let start = file.metadata().ok()?.len().saturating_sub(256 * 1024);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    file.take(256 * 1024).read_to_end(&mut buf).ok()?;
-    buf.rsplit(|b| *b == b'\n').find_map(event)
-}
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -129,19 +121,6 @@ fn base_dir() -> Option<std::path::PathBuf> {
             std::env::var_os("USERPROFILE").map(|v| std::path::PathBuf::from(v).join(".codex"))
         })
 }
-pub fn read() -> Option<Quota> {
-    let base = base_dir()?;
-    let mut files = Vec::new();
-    recent(&base.join("sessions"), 3, &mut files);
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let time = now();
-    files
-        .iter()
-        .take(4)
-        .filter_map(|(_, p)| last(p))
-        .max_by_key(|q| q.observed)
-        .filter(|q| q.observed <= time && time < q.reset && time - q.observed < 604800)
-}
 #[test]
 fn weekly_only() {
     let sample = r#"{"timestamp":"2026-12-20T17:24:15.153Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300},"secondary":{"window_minutes":10080,"used_percent":14.0,"resets_at":1798327668}}}}"#;
@@ -152,99 +131,256 @@ fn weekly_only() {
     assert!(event(sample.replace("codex", "other").as_bytes()).is_none());
 }
 
-// Activity is inferred from local turn boundaries, not from the quota delta.
-// Ignore stale sessions if Codex exited before writing the completion event.
-fn activity(bytes: &[u8]) -> Option<bool> {
-    for line in bytes.rsplit(|b| *b == b'\n') {
-        if !line.starts_with(b"{") {
-            continue;
-        }
-        let prefix = String::from_utf8_lossy(&line[..line.len().min(180)]);
-        let Some((_, kind)) = prefix.split_once(r#""type":"event_msg","payload":{"type":""#) else {
-            continue;
-        };
-        match kind.split('"').next()? {
-            "task_started" | "turn_started" => return Some(true),
-            "task_complete" | "turn_complete" | "turn_aborted" | "task_aborted" => {
-                return Some(false)
-            }
-            _ => {}
-        }
-    }
-    None
+// Read backwards in bounded blocks. Retain only the quota and activity marker,
+// even if a single image or tool result spans several megabytes.
+#[derive(Default, Clone, Copy)]
+struct Session {
+    end: u64,
+    modified: Option<SystemTime>,
+    quota: Option<Quota>,
+    active: Option<bool>,
 }
+impl Session {
+    fn update(&mut self, path: &Path, need_activity: bool) -> std::io::Result<()> {
+        let mut f = fs::File::open(path)?;
+        let meta = f.metadata()?;
+        let end = meta.len();
+        let modified = meta.modified().ok();
+        if self.end == end && self.modified == modified {
+            return Ok(());
+        }
+        let append = self.end > 0 && end > self.end;
+        let mut cursor = end;
+        let mut quota = None;
+        let mut active = None;
+        let mut carry = Vec::new();
+        let mut block = vec![0u8; 65536];
+        let floor = if append {
+            self.end.saturating_sub(16384)
+        } else {
+            0
+        }
+        .max(end.saturating_sub(16 * 1024 * 1024));
+        while cursor > floor {
+            let count = (cursor - floor).min(block.len() as u64) as usize;
+            cursor -= count as u64;
+            f.seek(SeekFrom::Start(cursor))?;
+            f.read_exact(&mut block[..count])?;
+            let mut bytes = block[..count].to_vec();
+            bytes.append(&mut carry);
+            let mut lines = bytes.split(|b| *b == b'\n');
+            if cursor > 0 {
+                let first = lines.next().unwrap_or_default();
+                carry.extend_from_slice(&first[..first.len().min(16384)]);
+            }
+            for line in lines.rev() {
+                if !line.starts_with(b"{") {
+                    continue;
+                }
+                let head = &line[..line.len().min(256)];
+                if !head.windows(11).any(|w| w == br#""event_msg""#) {
+                    continue;
+                }
+                if quota.is_none() {
+                    quota = event(line);
+                }
+                if need_activity && active.is_none() {
+                    active = activity(head);
+                }
+                if quota.is_some() && (active.is_some() || !need_activity) {
+                    break;
+                }
+            }
+            if quota.is_some() && (active.is_some() || !need_activity) {
+                break;
+            }
+            if append && cursor <= self.end.saturating_sub(16384) {
+                break;
+            }
+        }
+        if !append {
+            *self = Self::default();
+        }
+        self.quota = quota.or(self.quota);
+        self.active = active.or(self.active);
+        self.end = end;
+        self.modified = modified;
+        Ok(())
+    }
+}
+fn activity(head: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(head);
+    let (_, payload) = text.split_once(r#""payload""#)?;
+    let (_, kind) = payload.split_once(r#""type""#)?;
+    match kind.split('"').nth(1)? {
+        "task_started" | "turn_started" | "user_message" | "agent_reasoning" => Some(true),
+        "task_complete" | "turn_complete" | "turn_aborted" | "task_aborted" | "turn_failed"
+        | "task_failed" | "turn_cancelled" => Some(false),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
-pub struct Tracker {
+struct Tracker {
     files: Vec<(SystemTime, std::path::PathBuf)>,
-    scanned: u64,
-    states: std::collections::HashMap<std::path::PathBuf, (u64, bool)>,
+    scanned: Option<std::time::Instant>,
+    states: std::collections::HashMap<std::path::PathBuf, Session>,
+    latest: Option<Quota>,
 }
 impl Tracker {
-    pub fn working(&mut self) -> bool {
+    fn poll(&mut self, root: &Path) -> Option<Quota> {
         let time = now();
-        if self.scanned == 0 || time.abs_diff(self.scanned) >= 5 {
+        let discover = self
+            .scanned
+            .is_none_or(|at| at.elapsed().as_millis() >= 600);
+        if discover {
             self.files.clear();
-            if let Some(root) = base_dir() {
-                recent(&root.join("sessions"), 3, &mut self.files);
-            }
+            recent(root, 3, &mut self.files);
             self.files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            self.files.truncate(4);
             self.states
-                .retain(|p, _| self.files.iter().any(|(_, path)| path == p));
-            self.scanned = time;
+                .retain(|path, _| self.files.iter().any(|(_, p)| p == path));
+            self.scanned = Some(std::time::Instant::now());
         }
-        for (_, path) in &self.files {
-            let Ok(mut file) = fs::File::open(path) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else { continue };
-            if !meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|a| a.as_secs() < 180)
+        let mut working = false;
+        let mut best = self.latest.filter(|q| q.reset > time);
+        for (mtime, path) in &self.files {
+            let age = mtime.elapsed().unwrap_or_default().as_secs();
+            let live = age < 600;
+            if !live
+                && (!discover
+                    || best.is_some_and(|q| {
+                        q.observed > 0
+                            && mtime
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs()
+                                < q.observed
+                    }))
             {
                 continue;
             }
             let state = self.states.entry(path.clone()).or_default();
-            let end = meta.len();
-            if state.0 != end {
-                let start = if state.0 > end || state.0 == 0 {
-                    end.saturating_sub(2 * 1024 * 1024)
-                } else {
-                    state
-                        .0
-                        .saturating_sub(256)
-                        .max(end.saturating_sub(2 * 1024 * 1024))
-                };
-                let mut buf = Vec::new();
-                if file.seek(SeekFrom::Start(start)).is_err()
-                    || file.take(end - start).read_to_end(&mut buf).is_err()
-                {
-                    continue;
+            if state.modified != Some(*mtime) || live {
+                let _ = state.update(path, live);
+            }
+            if let Some(q) = state
+                .quota
+                .filter(|q| q.observed <= time && time < q.reset && time - q.observed < 604800)
+            {
+                if best.is_none_or(|old| {
+                    q.observed > old.observed
+                        || (q.observed == old.observed && q.remaining < old.remaining)
+                }) {
+                    best = Some(q);
                 }
-                state.1 = activity(&buf).unwrap_or(state.1);
-                state.0 = end;
             }
-            if state.1 {
-                return true;
-            }
+            working |= live
+                && state
+                    .active
+                    .unwrap_or_else(|| state.quota.is_some_and(|q| time.abs_diff(q.observed) < 45));
         }
-        false
+        self.latest = best;
+        best.map(|mut q| {
+            q.working = working;
+            q
+        })
+    }
+}
+
+// Independent of the media and performance queries. No polling while hidden.
+pub struct Monitor {
+    request: std::sync::mpsc::SyncSender<()>,
+    updates: std::sync::mpsc::Receiver<Option<Quota>>,
+    last: Option<std::time::Instant>,
+}
+impl Monitor {
+    pub fn new() -> Self {
+        let (request, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, updates) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Some(root) = base_dir().map(|p| p.join("sessions")) else {
+                return;
+            };
+            let mut tracker = Tracker::default();
+            let mut previous = None;
+            while rx.recv().is_ok() {
+                let next = tracker.poll(&root);
+                if next != previous {
+                    if tx.send(next).is_err() {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+        });
+        Self {
+            request,
+            updates,
+            last: None,
+        }
+    }
+    pub fn refresh(&mut self) -> Option<Option<Quota>> {
+        if self.last.is_none_or(|t| t.elapsed().as_millis() >= 175) {
+            let _ = self.request.try_send(());
+            self.last = Some(std::time::Instant::now());
+        }
+        self.updates.try_iter().last()
+    }
+}
+
+#[test]
+fn concurrent_usage_and_large_events() {
+    use std::io::Write;
+    let root = std::env::temp_dir().join(format!("dock-quota-{}-{}", std::process::id(), now()));
+    let folder = root.join("2026/12/21");
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("session.jsonl");
+    let begin = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    let end = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
+    let q = r#"{"timestamp":"2026-12-20T17:24:15.153Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":10080,"used_percent":37,"resets_at":2798327668}}}}"#;
+    fs::write(
+        &file,
+        format!("{begin}\n{q}\n{}\n", "x".repeat(3 * 1024 * 1024)),
+    )
+    .unwrap();
+    let mut state = Session::default();
+    state.update(&file, true).unwrap();
+    assert_eq!(state.quota.unwrap().remaining, 63);
+    assert_eq!(state.active, Some(true));
+    let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writeln!(f, "{end}").unwrap();
+    state.update(&file, true).unwrap();
+    assert_eq!(state.active, Some(false));
+    writeln!(f, "{begin}").unwrap();
+    state.update(&file, true).unwrap();
+    assert_eq!(state.active, Some(true));
+    drop(f);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn end_markers() {
+    for kind in [
+        "task_complete",
+        "turn_aborted",
+        "task_failed",
+        "turn_cancelled",
+    ] {
+        let line = format!(r#"{{"type": "event_msg", "payload": {{"type": "{kind}"}}}}"#);
+        assert_eq!(activity(line.as_bytes()), Some(false));
     }
 }
 #[test]
-fn turn_activity() {
-    let begin = br#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
-    assert_eq!(activity(begin), Some(true));
-    for end in ["task_complete", "turn_aborted"] {
-        let mut bytes = begin.to_vec();
-        bytes.extend_from_slice(b"\n");
-        bytes.extend_from_slice(
-            String::from_utf8_lossy(begin)
-                .replace("task_started", end)
-                .as_bytes(),
-        );
-        assert_eq!(activity(&bytes), Some(false));
-    }
+#[ignore = "Local integration check; prints only quota and activity"]
+fn live_status() {
+    let start = std::time::Instant::now();
+    let value = Tracker::default()
+        .poll(&base_dir().unwrap().join("sessions"))
+        .unwrap();
+    println!(
+        "remaining={} working={} age={}s poll={:?}",
+        value.remaining,
+        value.working,
+        now().abs_diff(value.observed),
+        start.elapsed()
+    );
 }
