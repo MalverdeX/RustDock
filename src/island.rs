@@ -607,7 +607,59 @@ fn audio_ignores_old_reads() {
     assert_eq!(control.level, None);
 }
 
+#[derive(Default, Clone, Copy)]
+struct Feedback {
+    from: f32,
+    target: f32,
+    start: Option<Instant>,
+    tap: Option<Instant>,
+}
+impl Feedback {
+    fn sample(&self, now: Instant) -> (f32, f32, bool) {
+        let elapsed = |s: Instant| now.saturating_duration_since(s).as_secs_f32();
+        let t = self.start.map_or(1., |s| {
+            elapsed(s) / if self.target > 0. { 0.115 } else { 0.165 }
+        });
+        let u = self.tap.map_or(1., |s| elapsed(s) / 0.225);
+        let pulse = if u < 0.25 {
+            motion::ease(u * 4.)
+        } else {
+            1. - motion::ease((u - 0.25) / 0.75)
+        };
+        (
+            self.from + (self.target - self.from) * motion::ease(t),
+            pulse,
+            t < 1. || u < 1.,
+        )
+    }
+    fn set(&mut self, on: bool, now: Instant, animate: bool) {
+        self.from = self.sample(now).0;
+        self.target = if on { 1. } else { 0. };
+        self.start = animate.then_some(now);
+        if !animate {
+            self.tap = None;
+        }
+    }
+}
+#[test]
+fn feedback_reverses_without_jumps_and_settles() {
+    let mut f = Feedback::default();
+    let now = Instant::now();
+    f.set(true, now, true);
+    let mid = now + Duration::from_millis(55);
+    let v = f.sample(mid).0;
+    assert!(v > 0. && v < 1.);
+    f.set(false, mid, true);
+    assert_eq!(v, f.sample(mid).0);
+    f.tap = Some(mid);
+    assert!(f.sample(mid + Duration::from_millis(56)).1 > 0.99);
+    assert_eq!(f.sample(mid + Duration::from_millis(240)), (0., 0., false));
+    f.set(true, mid, false);
+    assert_eq!(f.sample(mid), (1., 0., false));
+}
 pub struct Island {
+    feedback: [Feedback; 16],
+    slider: Option<usize>,
     quota_monitor: quota::Monitor,
     drag_volume: bool,
     audio: AudioControl,
@@ -626,11 +678,14 @@ pub struct Island {
     dirty: bool,
     hover: Option<Action>,
     key: (i32, i32, u32, bool, String, String, u64),
+    loading: bool,
+    previous: Option<(Surface, Instant)>,
+    magnet: (i32, i32),
     surface: Option<Surface>,
 }
 impl Island {
     pub unsafe fn new(class: &[u16], h: HWND) -> Self {
-        let hwnd = win(class, WS_EX_LAYERED, h);
+        let hwnd = win(class, WS_EX_LAYERED | WS_EX_TRANSPARENT, h);
         SetWindowTextW(hwnd, w("RustDock · Cristal").as_ptr());
         let (tx, requests) = mpsc::sync_channel(2);
         let (results, rx) = mpsc::channel();
@@ -650,10 +705,15 @@ impl Island {
             focus: Focus::new(),
             dirty: true,
             hover: None,
+            feedback: [Feedback::default(); 16],
+            slider: None,
             drag_time: None,
             drag_volume: false,
             audio: AudioControl::new(),
             key: Default::default(),
+            loading: true,
+            previous: None,
+            magnet: (0, 0),
             surface: None,
         }
     }
@@ -663,13 +723,30 @@ impl Island {
     fn change(&mut self, open: bool) {
         if open != self.open {
             self.open = open;
+            // The resting clock never steals clicks from the tabs behind it.
+            unsafe {
+                let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                SetWindowLongW(
+                    self.hwnd,
+                    GWL_EXSTYLE,
+                    if open {
+                        style & !WS_EX_TRANSPARENT
+                    } else {
+                        style | WS_EX_TRANSPARENT
+                    } as i32,
+                );
+            }
             if !open {
                 self.audio.bind("");
             }
+            self.previous = None;
+            self.magnet = (0, 0);
             self.motion.change(open);
             self.next = Instant::now();
             self.dirty = true;
             self.hover = None;
+            self.feedback = [Feedback::default(); 16];
+            self.slider = None;
         }
     }
     pub unsafe fn tick(&mut self, d: &Dock, p: POINT, full: bool) {
@@ -697,28 +774,18 @@ impl Island {
         }
         let now = Instant::now();
         let center = (d.area.left + d.area.right) / 2;
-        let trigger = hotspot(p.x - center, p.y - d.area.top) && GetAsyncKeyState(1) >= 0;
+        let trigger = hotspot(p.x - center, p.y - d.area.top, d.scale) && GetAsyncKeyState(1) >= 0;
         if trigger || self.open {
             if let Some(update) = self.quota_monitor.refresh() {
                 self.data.quota = update;
                 self.dirty = true;
             }
         }
-        if !self.visible {
-            if !trigger {
-                self.entered = None;
-                return;
-            }
-            if self.entered.get_or_insert(now).elapsed().as_millis() < 180 {
-                return;
-            }
-            self.leave = now;
-            self.change(true);
-        }
         let mut rect = zeroed::<RECT>();
         GetWindowRect(self.hwnd, &mut rect);
         let inside = trigger
-            || (self.visible
+            || (self.open
+                && self.visible
                 && PtInRect(&rect, p) != 0
                 && p.y > d.area.top + 2
                 && center == self.key.0);
@@ -743,10 +810,30 @@ impl Island {
         } else {
             None
         };
-        if self.hover != hover {
-            self.hover = hover;
-            self.dirty = true
+        let magnet =
+            if hover == Some(Action::Toggle) && motion::enabled() && self.motion.fraction() >= 1. {
+                let b = &BUTTONS[2];
+                let pull = |n: i32| (n / 7).clamp(-2, 2);
+                (
+                    pull(((p.x - rect.left) as f32 / d.scale) as i32 - PAD - b.0 - b.2 / 2),
+                    pull(((p.y - rect.top) as f32 / d.scale) as i32 - PAD - 74),
+                )
+            } else {
+                (0, 0)
+            };
+        if magnet != self.magnet {
+            self.magnet = magnet;
+            self.dirty = true;
         }
+        self.highlight(
+            hover,
+            if inside && self.open {
+                Some(self.local_point(d, p))
+            } else {
+                None
+            },
+            false,
+        );
         if self.audio.update(self.drag_volume) {
             self.dirty = true;
         }
@@ -755,7 +842,7 @@ impl Island {
                 self.audio.request(None);
             }
             let _ = self.tx.try_send(Request::Refresh(self.open));
-            self.next = now + Duration::from_secs(if self.open { 1 } else { 5 })
+            self.next = now + Duration::from_secs(if self.open { 1 } else { 3600 })
         }
         while let Ok(mut data) = self.rx.try_recv() {
             data.quota = self.data.quota;
@@ -766,6 +853,13 @@ impl Island {
                 || (self.drag_time.is_some() && (self.data.track != data.track || !data.seekable))
             {
                 self.cancel_seek();
+            }
+            if self.loading || self.data.track != data.track || self.data.cover != data.cover {
+                if self.open && self.motion.fraction() >= 1. && motion::enabled() {
+                    self.previous = self.surface.take().map(|c| (c, Instant::now()));
+                }
+                self.loading = false;
+                self.dirty = true;
             }
             if self.data != data {
                 self.data = data;
@@ -783,8 +877,12 @@ impl Island {
             d.scale.to_bits(),
             d.light,
             d.status.time.clone(),
-            d.status.bat.clone(),
-            self.focus.seconds(),
+            if self.open {
+                d.status.bat.clone()
+            } else {
+                String::new()
+            },
+            if self.open { self.focus.seconds() } else { 0 },
         );
         if !self.visible || key != self.key {
             self.key = key;
@@ -819,7 +917,43 @@ impl Island {
             self.dirty = true;
         }
     }
+    fn highlight(&mut self, hover: Option<Action>, point: Option<(i32, i32)>, tap: bool) {
+        let slider = point.and_then(|(x, y)| {
+            if volume_hit(x, y) && self.audio.level.is_some() {
+                Some(14)
+            } else if seek_hit(x, y) && self.data.seekable {
+                Some(15)
+            } else {
+                None
+            }
+        });
+        let hover = if slider.is_some() { None } else { hover };
+        if self.hover == hover && self.slider == slider && !tap {
+            return;
+        }
+        self.hover = hover;
+        self.slider = slider;
+        let now = Instant::now();
+        let animate = motion::enabled();
+        for (i, f) in self.feedback.iter_mut().enumerate() {
+            let on = slider == Some(i) || BUTTONS.get(i).is_some_and(|b| Some(b.4) == hover);
+            if on != (f.target > 0.) {
+                f.set(on, now, animate);
+            }
+            if tap && on && animate {
+                f.tap = Some(now);
+            }
+        }
+        self.dirty = true;
+    }
     pub unsafe fn pointer(&mut self, d: &Dock, msg: &MSG) -> bool {
+        if self.open
+            && self.motion.fraction() >= 1.
+            && matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN)
+        {
+            let (x, y) = self.local_point(d, msg.pt);
+            self.highlight(hit(x, y), Some((x, y)), msg.message == WM_LBUTTONDOWN);
+        }
         match msg.message {
             WM_LBUTTONDOWN if self.open && self.motion.fraction() >= 1. => {
                 let (x, y) = self.local_point(d, msg.pt);
@@ -958,17 +1092,26 @@ impl Island {
             return;
         }
         self.dirty = self.motion.fraction() < 1.;
-        if !self.open && !self.dirty {
-            ShowWindow(self.hwnd, SW_HIDE);
-            self.visible = false;
-            self.entered = None;
-            return;
-        }
+        let now = Instant::now();
+        let fx = self.feedback.map(|f| f.sample(now));
+        self.dirty |= fx.iter().any(|v| v.2);
         let t = self.motion.value().max(0.);
         let k = d.scale;
-        let width = 238 + ((W - 238) as f32 * t).round() as i32;
+        let width = CLOCK_W + ((W - CLOCK_W) as f32 * t).round() as i32;
         let expanded_height = H + if self.data.quota.is_some() { 58 } else { 0 };
-        let height = 40 + ((expanded_height - 40) as f32 * t).round() as i32;
+        let height = CLOCK_H + ((expanded_height - CLOCK_H) as f32 * t).round() as i32;
+        if t < 0.52 {
+            let c = clock_tab(width, height, k, t, &d.status.time);
+            c.show(
+                self.hwnd,
+                self.key.0 - c.width / 2,
+                self.key.1 - ((PAD as f32 * k) * (1. - smooth((t - 0.19) / 0.33))).round() as i32,
+            );
+            if IsWindowVisible(self.hwnd) == 0 {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            return;
+        }
         let v = |n: i32| (n as f32 * k).round() as i32;
         let (a, b) = (v(width), v(height));
         if self
@@ -983,52 +1126,15 @@ impl Island {
         p.glass(0, 0, a, b, (20. + 6. * t) * k, false);
         let lilac = 0xc7afff;
         let mint = 0x72ebca;
-        let wave = |x: i32, y: i32| {
-            for (i, h) in [6, 14, 22, 10, 17, 7].iter().enumerate() {
-                p.rect(
-                    (x + i as i32 * 4) as f32,
-                    (y - h / 2) as f32,
-                    2.6,
-                    *h as f32,
-                    1.3,
-                    if i < 3 { p.accent } else { lilac },
-                    1.,
-                    0.,
-                );
-            }
-        };
         let secs = self.focus.seconds();
         let timer = format!("{:02}:{:02}", secs / 60, secs % 60);
-        let active = self.focus.start.is_some() || secs != SESSION;
-        if t < 0.55 {
-            wave(17, 21);
-            p.label(49, 2, 55, 37, 17, 600, false, &d.status.time, p.fg);
-            p.label(width - 65, 2, 48, 37, 14, 600, true, &d.status.bat, mint);
-            if t < 0.55 {
-                p.label(
-                    105,
-                    2,
-                    width - 173,
-                    37,
-                    13,
-                    600,
-                    true,
-                    if active {
-                        if secs == 0 {
-                            "¡Listo!"
-                        } else {
-                            &timer
-                        }
-                    } else if self.data.title.is_empty() {
-                        "Cristal"
-                    } else {
-                        &self.data.title
-                    },
-                    lilac,
-                );
-            }
-        }
-        if t >= 0.55 {
+        let fade = smooth((t - 0.52) / 0.32);
+        let under = if fade < 1. {
+            Some(std::slice::from_raw_parts(c.data, (a * b) as usize).to_vec())
+        } else {
+            None
+        };
+        {
             let zoom = t.min(1.04);
             let p = control::Paint::new(c, k * zoom, false);
             let x = ((width as f32 / zoom - W as f32) * 0.5).round() as i32;
@@ -1039,62 +1145,69 @@ impl Island {
             if let Some(n) = self.audio.level {
                 let vy = 94. - n as f32 * 0.72;
                 p.rect(vx - 3., vy - 3., 6., 100. - vy, 3., lilac, 1., 0.);
-                let r = if self.drag_volume { 6. } else { 4.5 };
+                let r = if self.drag_volume { 6. } else { 4.5 + fx[14].0 };
+                let halo = r + 4.;
+                p.rect(
+                    vx - halo,
+                    vy - halo,
+                    halo * 2.,
+                    halo * 2.,
+                    halo,
+                    lilac,
+                    0.22 * fx[14].0,
+                    0.,
+                );
                 p.rect(vx - r, vy - r, 2. * r, 2. * r, r, p.fg, 1., 0.);
                 p.label(x + 92, 99, 32, 17, 11, 600, true, &format!("{n}%"), lilac);
             } else {
                 p.label(x + 92, 99, 32, 17, 11, 600, true, "—", p.sub);
             }
-            p.label(
-                x + 126,
-                y + 12,
-                157,
-                26,
-                17,
-                600,
-                false,
-                if self.data.title.is_empty() {
-                    "Sin reproducción"
-                } else {
-                    &self.data.title
-                },
-                p.fg,
-            );
-            p.label(
-                x + 126,
-                y + 36,
-                246,
-                17,
-                12,
-                400,
-                false,
-                &self.data.artist,
-                p.sub,
-            );
-            p.label(
-                x + 282,
-                y + 14,
-                55,
-                21,
-                12,
-                600,
-                true,
-                &d.status.time,
-                p.sub,
-            );
+            if self.loading {
+                p.rect((x + 126) as f32, 20., 119., 10., 5., p.sub, 0.24, 0.);
+                p.rect((x + 126) as f32, 40., 76., 7., 3.5, p.sub, 0.16, 0.);
+            } else {
+                p.label(
+                    x + 126,
+                    y + 12,
+                    157,
+                    26,
+                    17,
+                    600,
+                    false,
+                    if self.data.title.is_empty() {
+                        "Sin reproducción"
+                    } else {
+                        &self.data.title
+                    },
+                    p.fg,
+                );
+                p.label(
+                    x + 126,
+                    y + 36,
+                    246,
+                    17,
+                    12,
+                    400,
+                    false,
+                    &self.data.artist,
+                    p.sub,
+                );
+            }
             p.label(x + 340, y + 14, 48, 21, 12, 600, true, &d.status.bat, mint);
             for (i, b) in BUTTONS[..5].iter().enumerate() {
-                let cx = x + b.0 + b.2 / 2;
-                let cy = y + 74;
-                let hot = self.hover == Some(b.4);
-                let color = if hot || i == 0 && self.data.shuffle || i == 4 && self.data.repeat {
+                let (dx, dy) = if i == 2 { self.magnet } else { (0, 0) };
+                let cx = x + b.0 + b.2 / 2 + dx;
+                let (hot, tap, _) = fx[i];
+                let cy = y + 74 + dy + (tap * 2. - hot).round() as i32;
+                let color = if i == 0 && self.data.shuffle || i == 4 && self.data.repeat {
                     p.accent
                 } else {
-                    p.fg
+                    control::blend(p.fg, p.accent, hot)
                 };
+                let ring = 18. + 2. * hot - 3. * tap;
                 if i == 2 {
                     for n in 0..7 {
-                        let radius = 18. + n as f32;
+                        let radius = ring + n as f32;
                         p.rect(
                             cx as f32 - radius,
                             cy as f32 - radius,
@@ -1107,25 +1220,26 @@ impl Island {
                         );
                     }
                     p.rect(
-                        cx as f32 - 18.,
-                        cy as f32 - 18.,
-                        36.,
-                        36.,
-                        18.,
+                        cx as f32 - ring,
+                        cy as f32 - ring,
+                        ring * 2.,
+                        ring * 2.,
+                        ring,
                         p.accent,
                         1.,
                         1.7,
                     );
                 }
-                if hot {
+                if hot + tap > 0. {
+                    let r = ring - 3. + 2. * hot;
                     p.rect(
-                        cx as f32 - 17.,
-                        cy as f32 - 17.,
-                        34.,
-                        34.,
-                        17.,
+                        cx as f32 - r,
+                        cy as f32 - r,
+                        r * 2.,
+                        r * 2.,
+                        r,
                         p.accent,
-                        0.23,
+                        0.20 * hot + 0.16 * tap,
                         0.,
                     );
                 }
@@ -1224,22 +1338,24 @@ impl Island {
             }
             let pos = l + width * ratio;
             if self.data.seekable {
-                let r = if self.drag_time.is_some() { 6. } else { 4. };
-                p.rect(pos - 9., top - 7., 18., 18., 9., 0x5cecff, 0.22, 0.);
+                let r = if self.drag_time.is_some() {
+                    6.
+                } else {
+                    4. + 1.4 * fx[15].0
+                };
+                p.rect(
+                    pos - 9.,
+                    top - 7.,
+                    18.,
+                    18.,
+                    9.,
+                    0x5cecff,
+                    0.22 + 0.18 * fx[15].0,
+                    0.,
+                );
                 p.rect(pos - r, top + 2. - r, 2. * r, 2. * r, r, 0xffffff, 1., 0.);
             }
-            p.card(
-                (14 + x) as f32,
-                (132 + y) as f32,
-                185.,
-                72.,
-                18.,
-                if self.hover == Some(Action::Focus) {
-                    1.
-                } else {
-                    0.
-                },
-            );
+            p.card((14 + x) as f32, (132 + y) as f32, 185., 72., 18., fx[5].0);
             p.label(
                 29 + x,
                 139 + y,
@@ -1280,11 +1396,7 @@ impl Island {
                 500,
                 true,
                 "↻",
-                if self.hover == Some(Action::Reset) {
-                    p.accent
-                } else {
-                    p.sub
-                },
+                control::blend(p.sub, p.accent, fx[6].0),
             );
             p.card((209 + x) as f32, (132 + y) as f32, 185., 72., 18., 0.);
             for (i, (name, value, col)) in [
@@ -1392,8 +1504,10 @@ impl Island {
             }
         }
         if self.open && self.motion.fraction() >= 1. {
-            for b in &BUTTONS[7..] {
-                if self.hover == Some(b.4) && (b.4 != Action::Chat || self.data.quota.is_some()) {
+            for (i, b) in BUTTONS.iter().enumerate().skip(5) {
+                let (hot, tap, _) = fx[i];
+                let alpha = if i == 5 { 0. } else { 0.11 * hot } + 0.13 * tap;
+                if alpha > 0. && (b.4 != Action::Chat || self.data.quota.is_some()) {
                     let radius = if b.4 == Action::Source && b.0 == 14
                         || b.4 == Action::Tasks
                         || b.4 == Action::Chat
@@ -1402,18 +1516,50 @@ impl Island {
                     } else {
                         8.
                     };
+                    let inset = 2. * (1. - hot) + 1.5 * tap;
                     p.rect(
-                        b.0 as f32, b.1 as f32, b.2 as f32, b.3 as f32, radius, p.accent, 0.11, 0.,
+                        b.0 as f32 + inset,
+                        b.1 as f32 + inset,
+                        b.2 as f32 - 2. * inset,
+                        b.3 as f32 - 2. * inset,
+                        radius,
+                        p.accent,
+                        alpha,
+                        0.,
                     );
                 }
             }
         }
+        if let Some(bg) = under {
+            for (dst, src) in std::slice::from_raw_parts_mut(c.data, bg.len())
+                .iter_mut()
+                .zip(bg)
+            {
+                *dst = control::blend(src, *dst, fade);
+            }
+        }
+        clock_title(&p, width, t, 0, &d.status.time);
+        if let Some((old, start)) = &self.previous {
+            let f = motion::ease(start.elapsed().as_secs_f32() / 0.16);
+            if f < 1. && old.width == a && old.height == b {
+                for (left, top, right, bottom) in
+                    [(14, 24, 94, 106), (125, 10, 282, 54), (282, 36, 380, 54)]
+                {
+                    for j in v(top)..v(bottom).min(b) {
+                        for i in v(left)..v(right).min(a) {
+                            let idx = (j * a + i) as usize;
+                            let dst = c.data.add(idx);
+                            *dst = control::blend(*old.data.add(idx), *dst, f);
+                        }
+                    }
+                }
+                self.dirty = true;
+            } else {
+                self.previous = None;
+            }
+        }
         let out = glow(c, k, t);
-        out.show(
-            self.hwnd,
-            self.key.0 - out.width / 2,
-            self.key.1 - ((1. - t.min(1.)) * out.height as f32) as i32,
-        );
+        out.show(self.hwnd, self.key.0 - out.width / 2, self.key.1);
         if IsWindowVisible(self.hwnd) == 0 {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1434,17 +1580,89 @@ fn controls() {
     assert_eq!(f.seconds(), 0);
 }
 
-fn hotspot(dx: i32, dy: i32) -> bool {
-    (-120..120).contains(&dx) && (0..3).contains(&dy)
+const CLOCK_W: i32 = 84;
+const CLOCK_H: i32 = 24;
+fn smooth(t: f32) -> f32 {
+    let u = t.clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+// Signed distance to the lower corner and the concave shoulders meeting the bezel.
+fn edge(x: f32, y: f32, w: f32, h: f32, t: f32) -> f32 {
+    let side = x.abs() - w * 0.5;
+    let shoulder = 10. * (1. - smooth(t / 0.19));
+    if shoulder > 0. && y < shoulder {
+        return shoulder - ((shoulder - side).max(0.).powi(2) + (shoulder - y).powi(2)).sqrt();
+    }
+    let bottom = 13. + (7. + 6. * t) * smooth(t / 0.52);
+    let (v, r) = if y < h * 0.5 {
+        (-y, (20. + 6. * t) * smooth((t - 0.19) / 0.33))
+    } else {
+        (y - h, bottom)
+    };
+    let (a, b) = (side + r, v + r);
+    a.max(0.).hypot(b.max(0.)) + a.max(b).min(0.) - r
+}
+fn hotspot(dx: i32, dy: i32, scale: f32) -> bool {
+    let x = (dx as f32 + 0.5) / scale;
+    let y = (dy as f32 + 0.5) / scale;
+    dy >= 0
+        && x.abs() < CLOCK_W as f32 / 2.
+        && y < CLOCK_H as f32
+        && edge(x, y, CLOCK_W as f32, CLOCK_H as f32, 0.) <= 0.
+}
+unsafe fn clock_tab(w: i32, h: i32, k: f32, t: f32, time: &str) -> Surface {
+    let pad = (PAD as f32 * k).round() as i32;
+    let c = Surface::new(
+        (w as f32 * k).round() as i32 + 2 * pad,
+        (h as f32 * k).round() as i32 + 2 * pad,
+    );
+    let lift = smooth((t - 0.19) / 0.33);
+    for j in 0..c.height {
+        let y = (j as f32 + 0.5 - pad as f32) / k;
+        for i in 0..c.width {
+            let x = (i as f32 + 0.5 - c.width as f32 / 2.) / k;
+            let u = (x / w as f32 + 0.5).clamp(0., 1.);
+            let v = (y / h as f32).clamp(0., 1.);
+            let d = edge(x, y, w as f32, h as f32, t);
+            let hue = control::blend(0x32e6ff, 0xbf92ff, smooth((u - 0.18) / 0.64));
+            let rim = (1. - (d + 0.42).abs() / 1.12).max(0.);
+            let haze = (1. - d.abs() / 11.).max(0.).powi(3);
+            let base = control::blend(0x101422, 0x1c2332, v);
+            let tint = control::blend(base, hue, 0.13 * (2. * u - 1.).abs() + 0.09 * haze);
+            let mut px = control::alpha(tint, 0.97 * (0.5 - d * k).clamp(0., 1.));
+            if d > 0. {
+                control::ink(&mut px, hue, haze * (0.25 + 0.31 * lift));
+            }
+            control::ink(&mut px, hue, rim * (0.74 + 0.17 * lift));
+            *c.data.add((j * c.width + i) as usize) = px;
+        }
+    }
+    let p = control::Paint::new(&c, k, false);
+    clock_title(&p, w, t, PAD, time);
+    c
+}
+unsafe fn clock_title(p: &control::Paint<'_>, width: i32, t: f32, pad: i32, time: &str) {
+    let f = t.clamp(0., 1.);
+    let cx = width / 2 + (105. * f).round() as i32;
+    p.label(
+        pad + cx - 27,
+        pad + 1 + (13. * f).round() as i32,
+        55,
+        21,
+        14 - (2. * f).round() as i32,
+        600,
+        true,
+        time,
+        control::blend(0xf4f8ff, p.sub, f),
+    );
 }
 #[test]
 fn trigger_bounds() {
-    assert!(hotspot(0, 0));
-    assert!(hotspot(119, 2));
-    assert!(hotspot(-120, 0));
-    assert!(!hotspot(120, 0));
-    assert!(!hotspot(-121, 0));
-    assert!(!hotspot(0, 3));
+    for k in [1, 2, 3] {
+        let hit = |x, y| hotspot(x * k, y * k, k as f32);
+        assert!(hit(0, 0) && hit(40, 1) && hit(-40, 1) && hit(0, 23));
+        assert!(!hit(42, 0) && !hit(41, 23) && !hit(-44, 3) && !hit(0, 24) && !hit(0, -1));
+    }
 }
 use std::sync::Arc;
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as Properties;

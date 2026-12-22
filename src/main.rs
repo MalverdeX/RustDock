@@ -2423,7 +2423,8 @@ impl Dock {
         }
         let mut moving = false;
         let now = Instant::now();
-        let factor = 1. - (-24. * (now - self.zoom_at).as_secs_f32().min(0.016)).exp();
+        let magnify = self.zoom && motion::enabled();
+        let factor = if !magnify { 1. } else { 1. - (-24. * (now - self.zoom_at).as_secs_f32().min(0.016)).exp() };
         self.zoom_at = now;
         for (i, amount) in self.status_hover.iter_mut().enumerate().skip(1) {
             let goal = if self.part as usize == i && !self.drag {
@@ -2431,7 +2432,7 @@ impl Dock {
             } else {
                 0.
             };
-            if (*amount - goal).abs() > 0.007 && self.zoom {
+            if (*amount - goal).abs() > 0.007 && magnify {
                 *amount += factor * (goal - *amount);
                 moving = true;
             } else if *amount != goal {
@@ -2441,7 +2442,7 @@ impl Dock {
         }
         for i in 0..self.apps.len() {
             let d = (p.x - self.left - self.center(i)) as f32 / self.step() as f32;
-            let t = if self.zoom && hot.is_some() && !self.drag {
+            let t = if magnify && hot.is_some() && !self.drag {
                 (-1.75 * d * d).exp()
             } else {
                 0.

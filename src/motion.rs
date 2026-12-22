@@ -135,6 +135,14 @@ impl Motion {
         self.start = Instant::now();
     }
 }
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+#[test]
+fn ease_endpoints() {
+    assert_eq!([ease(-1.), ease(0.5), ease(2.)], [0., 0.5, 1.]);
+}
 pub fn enabled() -> bool {
     unsafe {
         let mut on = 1i32;

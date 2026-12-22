@@ -66,7 +66,7 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
     let fg = if d.light { 0x00332920 } else { 0x00faf8f5 };
     let accent = if d.light { 0x00925e00 } else { 0x00ffcb40 };
     let bg = if d.light { 0xfff8fafd } else { 0xff1d2026 };
-    let draw = |hover: i32| {
+    let draw = |hover: i32, position: f32, held: f32| {
         c.clear();
         c.fill(
             0,
@@ -77,6 +77,26 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
             if d.light { 0xffbac5d0 } else { 0xff424853 },
         );
         c.fill(1, 1, width - 2, height - 2, 15, bg);
+        if hover >= 0 {
+            let top = 8 + (position * row as f32).round() as i32;
+
+            c.fill(
+                7,
+                top,
+                width - 14,
+                row,
+                7,
+                if d.light { 0xffe3edf5 } else { 0xff30353c },
+            );
+            c.fill(
+                7,
+                top + row / 4,
+                4,
+                row / 2,
+                2,
+                if d.light { 0xff017ab6 } else { 0xff42c5ff },
+            );
+        }
         let mut group = 0;
         for (i, (id, name, checked)) in rows.iter().enumerate() {
             let top = 8 + row * i as i32;
@@ -101,22 +121,14 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
                 );
                 continue;
             }
-            if hover == i as i32 {
+            if *id == 14 && held > 0. {
                 c.fill(
-                    7,
-                    top,
-                    width - 14,
-                    row,
-                    7,
-                    if d.light { 0xffe3edf5 } else { 0xff30353c },
-                );
-                c.fill(
-                    7,
-                    top + row / 4,
-                    4,
-                    row / 2,
+                    14,
+                    top + row - 3,
+                    ((width - 28) as f32 * held).round().max(1.) as i32,
                     2,
-                    if d.light { 0xff017ab6 } else { 0xff42c5ff },
+                    1,
+                    0xffff7777,
                 );
             }
             let tint = if *id == 14 {
@@ -156,7 +168,7 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
         }
     };
     if env::args().any(|a| a == "--check") {
-        draw(3);
+        draw(3, 3., 0.);
         c.snapshot(if d.light { "light.ppm" } else { "menu.ppm" });
         return 0;
     }
@@ -165,7 +177,7 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
     if h.is_null() {
         return 0;
     }
-    draw(-1);
+    draw(-1, -1., 0.);
     let transition = |opening: bool| {
         if !motion::enabled() {
             return;
@@ -200,6 +212,12 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
     let mut msg: MSG = zeroed();
     let mut result = 0;
     let mut pressed = None;
+    let mut hold: Option<Instant> = None;
+    let mut confirmed = false;
+    let mut glide: Option<(Instant, f32)> = None;
+    let mut pos = -1f32;
+    let animate = motion::enabled();
+    let timer = SetTimer(h, 71, 16, None);
     loop {
         if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
             PostQuitMessage(0);
@@ -207,6 +225,7 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
         }
         let target = hit_row(rows, msg.pt.x - x, msg.pt.y - y, width, row);
         let hit = target.map_or(-1, |i| i as i32);
+        let last = sel;
         match msg.message {
             WM_MOUSEMOVE => {
                 if hit == sel {
@@ -220,15 +239,19 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
                     break;
                 }
                 pressed = target;
+                if target.is_some_and(|i| rows[i].0 == 14) {
+                    hold = Some(Instant::now());
+                }
                 sel = hit;
             }
             WM_LBUTTONUP => {
                 result = clicked(rows, pressed, target);
+                confirmed = hold.is_some_and(|s| s.elapsed().as_millis() >= 650);
                 break;
             }
             WM_KEYDOWN => match msg.wParam as u16 {
                 VK_ESCAPE => break,
-                VK_RETURN => {
+                VK_RETURN | VK_SPACE => {
                     if sel >= 0 {
                         result = rows[sel as usize].0 as i32;
                     }
@@ -252,7 +275,9 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
                 if GetCapture() != d.h || GetAsyncKeyState(VK_ESCAPE as i32) < 0 {
                     break;
                 }
-                continue;
+                if msg.hwnd != h || msg.wParam != timer || (hold.is_none() && glide.is_none()) {
+                    continue;
+                }
             }
             _ => {
                 TranslateMessage(&msg);
@@ -260,11 +285,45 @@ pub unsafe fn popup(d: &Dock, p: POINT, rows: &[Row]) -> i32 {
                 continue;
             }
         }
-        draw(sel);
+        if last != sel {
+            hold = None;
+            glide = if animate && timer != 0 && last >= 0 && sel >= 0 && (last - sel).abs() == 1 {
+                Some((Instant::now(), pos))
+            } else {
+                None
+            };
+        }
+        pos = sel as f32;
+        if let Some((start, from)) = glide {
+            let f = motion::ease(start.elapsed().as_secs_f32() / 0.092);
+            pos = from + (pos - from) * f;
+            if f >= 1. {
+                glide = None;
+            }
+        }
+        draw(
+            sel,
+            pos,
+            hold.map_or(0., |s| (s.elapsed().as_secs_f32() / 0.65).min(1.)),
+        );
         c.show(h, x, y);
+    }
+    if timer != 0 {
+        KillTimer(h, timer);
     }
     ReleaseCapture();
     transition(false);
     DestroyWindow(h);
+    if result == 14
+        && !confirmed
+        && MessageBoxW(
+            d.h,
+            w("¿Salir de RustDock?").as_ptr(),
+            w("RustDock").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        ) != IDYES
+    {
+        return 0;
+    }
     result
 }
